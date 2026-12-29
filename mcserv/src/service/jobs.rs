@@ -1070,11 +1070,13 @@ pub fn container_memory() -> u64 {
 /// Returns the maximum heap size for a memory limit, in bytes.
 ///
 /// This is three quarters of the limit and leaves at least 1 GiB free, but is never below half of
-/// the limit or 512 MiB.
+/// the limit or 512 MiB. On a 32-bit processor it is at most 2 GiB.
 pub fn java_memory(limit: u64) -> u64 {
     const GIGABYTE: u64 = 1 << 30;
+    // 32-bit Java cannot address more than about 3 GiB, including what it uses outside the heap
+    let most = if cfg!(target_pointer_width = "32") { 2 * GIGABYTE } else { u64::MAX };
     let share = (limit / 4 * 3).min(limit.saturating_sub(GIGABYTE));
-    share.max(limit / 2).max(GIGABYTE / 2)
+    share.max(limit / 2).max(GIGABYTE / 2).min(most)
 }
 
 /// Returns whether a log line reports a finished save.
