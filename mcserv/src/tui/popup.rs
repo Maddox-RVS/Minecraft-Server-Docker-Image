@@ -65,6 +65,16 @@ impl Popup {
         }
     }
 
+    /// Whether there's something to type in. Elsewhere, pasted letters would count as answers.
+    pub fn takes_text(&self) -> bool {
+        match self {
+            Popup::Menu(_) | Popup::Confirm(_) => false,
+            Popup::Input(_) | Popup::Versions(_) => true,
+            Popup::NewWorld(form) => form.focus < 2,
+            Popup::Upload(upload) => upload.kind == UploadKind::World && upload.review.is_some() && !upload.leaving,
+        }
+    }
+
     pub fn on_scroll(&mut self, app: &mut App, key: KeyCode) -> Step {
         match self {
             Popup::Menu(_) | Popup::Versions(_) => self.on_key(app, key),
@@ -130,6 +140,7 @@ impl Popup {
             Popup::Input(_) => &[("Type", "text"), ("Enter", "save"), ("Esc", "back")],
             Popup::Versions(_) => &[("Type", "search"), ("▲ ▼", "move"), ("Tab", "snapshots"), ("Enter", "choose"), ("Esc", "back")],
             Popup::NewWorld(_) => &[("▲ ▼", "move"), ("◀ ▶", "change"), ("Enter", "next"), ("Esc", "back")],
+            Popup::Upload(upload) if upload.leaving => &[("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "back")],
             Popup::Upload(_) => &[("▲ ▼", "move"), ("Enter", "choose"), ("Esc", "back")],
         }
     }
@@ -695,7 +706,9 @@ pub struct UploadPopup {
     name: String,
     error: Option<String>,
     importing: bool,
+    /// Asking whether to keep the file, which is what's chosen at first.
     leaving: bool,
+    delete_focused: bool,
 }
 
 impl UploadPopup {
@@ -711,6 +724,7 @@ impl UploadPopup {
             error: None,
             importing: false,
             leaving: false,
+            delete_focused: false,
         }
     }
 
@@ -774,15 +788,15 @@ impl UploadPopup {
         }
         if self.leaving {
             match key {
-                KeyCode::Char('y') | KeyCode::Enter => return self.leave(app, false),
-                KeyCode::Char('n') => return self.leave(app, true),
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.delete_focused = !self.delete_focused,
+                KeyCode::Enter | KeyCode::Char(' ') => return self.leave(app, !self.delete_focused),
                 KeyCode::Esc => self.leaving = false,
                 _ => {}
             }
             return Step::Stay;
         }
         match key {
-            KeyCode::Esc => self.leaving = true,
+            KeyCode::Esc => (self.leaving, self.delete_focused) = (true, false),
             KeyCode::Enter => {
                 let name = self.name.trim().to_string();
                 if self.kind == UploadKind::World
@@ -923,7 +937,7 @@ impl UploadPopup {
         if self.leaving {
             let inner = window(buffer, area, 54, 8, "Not importing");
             text_centered(buffer, inner, inner.y + 1, "Keep the file in the upload folder?", TEXT, false);
-            return buttons(buffer, inner, "Keep", "Delete", RED_SURFACE, Some(true));
+            return buttons(buffer, inner, "Keep", "Delete", RED_SURFACE, Some(self.delete_focused));
         }
         let notes: Vec<String> = review.notes.iter().flat_map(|note| wrap(&format!("• {note}"), 52)).collect();
         let error = self.error.as_deref().map(|error| wrap(error, 52)).unwrap_or_default();

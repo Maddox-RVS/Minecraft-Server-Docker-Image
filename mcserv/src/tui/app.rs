@@ -73,10 +73,14 @@ pub struct App {
     pub targets: Vec<(Rect, Target)>,
     pub tick: usize,
     seen_activity: Option<u64>,
+    /// Whose versions were asked for last, as an answer about another jar type can still be on its way.
+    versions_wanted: Option<JarType>,
     commands: Sender<Command>,
     interest: Arc<Mutex<Interest>>,
     sender: Sender<Message>,
     messages: Receiver<Message>,
+    #[cfg(test)]
+    pub last_sent: Option<Command>,
 }
 
 impl App {
@@ -101,10 +105,13 @@ impl App {
             targets: vec![],
             tick: 0,
             seen_activity: None,
+            versions_wanted: None,
             commands,
             interest: Arc::default(),
             sender,
             messages,
+            #[cfg(test)]
+            last_sent: None,
         }
     }
 
@@ -145,6 +152,8 @@ impl App {
     /// Asks the service for something, without making the screen wait for it.
     pub fn send(&mut self, command: Command) {
         self.working += 1;
+        #[cfg(test)]
+        self.last_sent.replace(command.clone());
         self.commands.send(command).ok();
     }
 
@@ -152,6 +161,7 @@ impl App {
         if !matches!(&self.versions, Some((current, Ok(_))) if *current == jar_type) {
             self.versions = None;
         }
+        self.versions_wanted = Some(jar_type);
         let sender = self.sender.clone();
         thread::spawn(move || {
             let result = match Client::default().request(&Request::Versions { jar_type }) {
@@ -211,6 +221,7 @@ impl App {
             Message::Lost(error) => {
                 self.lost = Some(error);
             }
+            Message::Versions(jar_type, _) if self.versions_wanted.is_some_and(|wanted| wanted != jar_type) => {}
             Message::Versions(jar_type, versions) => {
                 self.versions = Some((jar_type, versions));
                 popup_step(self, |popup, app| popup.on_versions(app));
@@ -304,7 +315,10 @@ impl App {
     pub fn on_paste(&mut self, text: &str) {
         let text: String = text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
         for character in text.chars() {
-            if !self.popups.is_empty() {
+            if let Some(popup) = self.popups.last() {
+                if !popup.takes_text() {
+                    return;
+                }
                 popup_step(self, |popup, app| popup.on_key(app, KeyCode::Char(character)));
             } else if self.tab == Tab::Console {
                 self.on_console_key(KeyCode::Char(character));

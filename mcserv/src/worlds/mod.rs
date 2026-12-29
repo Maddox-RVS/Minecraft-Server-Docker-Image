@@ -391,6 +391,14 @@ pub fn has_split_settings(world: &Path) -> bool {
     world.join(OVERWORLD).join(DATA).join(SHARED[0]).is_file()
 }
 
+/// Whether a world is laid out the way only Paper does it.
+pub fn looks_like_paper(name: &str) -> bool {
+    worlds_dir().is_ok_and(|dir| {
+        has_split_settings(&dir.join(name))
+            || PARTS.iter().any(|(suffix, dimension)| dir.join(format!("{name}{suffix}")).join(dimension).is_dir())
+    })
+}
+
 fn has_chunks(dimension: &Path) -> bool {
     fs::read_dir(dimension.join("region")).is_ok_and(|mut files| files.next().is_some())
 }

@@ -858,6 +858,7 @@ fn duration(seconds: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::protocol::Command;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -976,6 +977,8 @@ mod tests {
         app.snapshot.properties.push(("online-mode".into(), "true".into()));
         tabs::act(&mut app, Act::Property("online-mode".into()), 1);
         assert!(render(&mut app, 80, 24).contains("any name") && app.working == sent);
+        app.on_paste("yes"); // pasted text isn't an answer
+        assert!(app.working == sent && app.popups.len() == 1);
         press(&mut app, &[KeyCode::Char('y')]);
         assert_eq!(app.working, sent + 1);
         app.working = 0;
@@ -1061,5 +1064,42 @@ mod tests {
     fn formats_durations() {
         assert_eq!([5, 65, 3700, 90000, 172800].map(duration), ["5s", "1m", "1h 1m", "1d 1h", "2d"]);
         assert_eq!([30, 60, 720, 1440, 2880].map(period), ["30 minutes", "1 hour", "12 hours", "1 day", "2 days"]);
+    }
+
+    #[test]
+    fn an_upload_is_kept_unless_told_otherwise() {
+        for (keys, deleted) in [(vec![KeyCode::Enter], false), (vec![KeyCode::Right, KeyCode::Enter], true)] {
+            let mut app = App::new();
+            let mut state = snapshot();
+            let upload = "Castle.zip".to_string();
+            state.uploads = vec![crate::protocol::Upload { name: upload.clone(), size: 5, complete: true }];
+            state.review = Some(crate::protocol::Review {
+                kind: UploadKind::World,
+                upload: upload.clone(),
+                name: "Castle".into(),
+                notes: vec![],
+                error: None,
+            });
+            app.on_message(Message::Snapshot(Box::new(state.clone())));
+            tabs::act(&mut app, Act::UploadWorld, 0);
+            press(&mut app, &[KeyCode::Enter]);
+            app.on_message(Message::Done(Command::CheckUpload { kind: UploadKind::World, name: upload }, Ok(())));
+            press(&mut app, &[KeyCode::Esc]);
+            assert!(render(&mut app, 80, 24).contains("Keep the file"));
+            app.on_paste("y");
+            press(&mut app, &keys);
+            assert!(app.popups.is_empty());
+            assert_eq!(matches!(app.last_sent, Some(Command::DeleteUpload(_))), deleted);
+        }
+    }
+
+    #[test]
+    fn late_version_lists_are_ignored() {
+        let mut app = App::new();
+        app.fetch_versions(JarType::Paper);
+        app.on_message(Message::Versions(JarType::Vanilla, Ok(vec![])));
+        assert!(app.versions.is_none());
+        app.on_message(Message::Versions(JarType::Paper, Ok(vec![])));
+        assert!(app.versions.is_some());
     }
 }

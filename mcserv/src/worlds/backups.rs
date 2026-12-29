@@ -77,9 +77,9 @@ fn next_time(now: DateTime, backups: &[Backup]) -> DateTime {
     after.map_or(now, |after| after.max(now))
 }
 
-/// When the newest safety copy was made.
-pub fn last_copy(world: &str) -> Option<SystemTime> {
-    let copy = list(world).into_iter().find(|backup| backup.reason.is_some())?;
+/// When the newest safety copy with this reason was made.
+pub fn last_copy(world: &str, reason: &str) -> Option<SystemTime> {
+    let copy = list(world).into_iter().find(|backup| backup.reason.as_deref() == Some(reason))?;
     fs::metadata(backups_dir().ok()?.join(world).join(copy.file)).ok()?.modified().ok()
 }
 

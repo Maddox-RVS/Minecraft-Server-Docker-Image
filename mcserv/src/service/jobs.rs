@@ -389,13 +389,15 @@ impl Service {
         {
             bail!(Unconfirmed(format!("{risk} Start the server yourself to confirm.")));
         }
-        // Trying again after a failed start would only push out other copies
+        const REASON: &str = "before version change";
+        // Trying again after a failed start would only push out other copies. The copy made when
+        // loading a backup doesn't count, as that's of the world it replaced.
         let changed = worlds::folders(world)?.iter().filter_map(|folder| archive::last_change(folder)).max();
-        if backups::last_copy(world).is_some_and(|copied| changed.is_some_and(|changed| changed < copied)) {
+        if backups::last_copy(world, REASON).is_some_and(|copied| changed.is_some_and(|changed| changed < copied)) {
             return Ok(());
         }
         self.say(Tone::Info, format!("Backing up \"{world}\" first, as it's opened with {} now", change.what));
-        self.pack_backup(job, world, None, Some("before version change"))?;
+        self.pack_backup(job, world, None, Some(REASON))?;
         Ok(())
     }
 
@@ -404,7 +406,9 @@ impl Service {
         let last = worlds::last_used(world);
         let written = crate::server::level::read(&crate::server::worlds_dir().ok()?.join(world)).ok()?.version;
         let old_version = written.clone().or(last.as_ref().map(|last| last.version.clone()))?;
-        let old_type = last.as_ref().map(|last| last.jar_type).filter(|old| *old != jar_type);
+        // Nothing is noted down for imports and loaded backups, but Paper's folders give it away
+        let guess = || worlds::looks_like_paper(world).then_some(JarType::Paper);
+        let old_type = last.as_ref().map(|last| last.jar_type).or_else(guess).filter(|old| *old != jar_type);
         let old_released = match &last {
             Some(last) if last.version == old_version => Some(last.released.clone()),
             _ => self.released(&old_version),

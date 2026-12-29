@@ -465,7 +465,8 @@ fn change_property(app: &mut App, key: &str, step: isize) {
             let step = if step == 0 { 1 } else { step };
             choices[(index as isize + step).rem_euclid(choices.len() as isize) as usize].into()
         }
-        Control::Number(number) if step != 0 => number.saturating_add(step as i64).to_string(),
+        // Where a negative number means something, it can be typed
+        Control::Number(number) if step != 0 => number.saturating_add(step as i64).max(number.min(0)).to_string(),
         Control::Text if step != 0 => return,
         _ => {
             let label = COMMON.iter().find(|(name, ..)| *name == key).map_or(key, |(_, label, _)| label);

@@ -51,7 +51,15 @@ impl Service {
             Command::Kill => self.kill(),
             Command::Restart { accept_risk } => self.begin_restart(accept_risk),
             Command::SetJarType(jar_type) => self.set_jar_type(jar_type),
-            Command::SetVersion(version) => self.change_config(|config| config.server.version = version),
+            Command::SetVersion(version) => {
+                // Someone else can have picked another jar type in the meantime
+                let jar_type = self.jar_type()?;
+                ensure!(
+                    self.versions(jar_type)?.iter().any(|offered| offered.id == version),
+                    "{jar_type} has no version {version}"
+                );
+                self.change_config(|config| config.server.version = version)
+            }
             Command::ShowSnapshots { jar_type, shown } => {
                 self.change_config(|config| config.snapshots.set(jar_type, shown))
             }
