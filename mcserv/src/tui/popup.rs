@@ -467,9 +467,11 @@ impl VersionPicker {
             _ => return vec![],
         };
         let search = self.search.to_lowercase();
+        // The one in use is always there, or the list would open on another one
+        let current = Self::current(app);
         versions
             .iter()
-            .filter(|version| self.snapshots || !version.preview)
+            .filter(|version| self.snapshots || !version.preview || Some(version.id.as_str()) == current)
             .filter(|version| version.id.to_lowercase().contains(&search))
             .collect()
     }

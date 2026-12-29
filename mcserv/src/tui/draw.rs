@@ -1102,4 +1102,26 @@ mod tests {
         app.on_message(Message::Versions(JarType::Paper, Ok(vec![])));
         assert!(app.versions.is_some());
     }
+
+    #[test]
+    fn the_picker_shows_a_beta_thats_in_use() {
+        let mut app = App::new();
+        app.on_message(Message::Snapshot(Box::new(snapshot())));
+        let server = &mut app.snapshot.config.as_mut().unwrap().server;
+        server.version = "99.1".into();
+        let jar_type = server.jar_type;
+        tabs::act(&mut app, Act::Version, 0);
+        let version = |id: &str, preview| crate::provisioner::Version {
+            id: id.into(),
+            released: String::new(),
+            preview,
+            note: String::new(),
+        };
+        let list = vec![version("99.2-rc", true), version("99.1", true), version("99.0", false)];
+        app.on_message(Message::Versions(jar_type, Ok(list)));
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("99.1") && screen.contains("99.0") && !screen.contains("99.2"));
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(matches!(&app.last_sent, Some(Command::SetVersion(version)) if version == "99.1"));
+    }
 }
