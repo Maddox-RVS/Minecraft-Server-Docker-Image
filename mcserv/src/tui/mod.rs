@@ -1,0 +1,54 @@
+mod app;
+mod draw;
+mod theme;
+mod widgets;
+
+use std::io::{IsTerminal, stdin, stdout};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
+use ratatui::crossterm::execute;
+
+use app::App;
+
+pub fn run() -> Result<()> {
+    if !stdin().is_terminal() || !stdout().is_terminal() {
+        bail!("the server manager needs a terminal, connect with plain \"ssh\" and no command");
+    }
+    let mut terminal = ratatui::init();
+    let restore = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        execute!(stdout(), DisableMouseCapture).ok();
+        restore(info);
+    }));
+    execute!(stdout(), EnableMouseCapture)?;
+
+    let result = main_loop(&mut terminal);
+
+    execute!(stdout(), DisableMouseCapture).ok();
+    ratatui::restore();
+    result
+}
+
+fn main_loop(terminal: &mut DefaultTerminal) -> Result<()> {
+    let mut app = App::new();
+    app.spawn_workers();
+    while !app.quit {
+        app.receive_messages();
+        terminal.draw(|frame| draw::draw(&mut app, frame))?;
+
+        // Everything already waiting is handled before drawing again, so fast input never lags
+        let mut timeout = Duration::from_millis(if app.is_animating() { 80 } else { 200 });
+        while event::poll(timeout)? {
+            match event::read()? {
+                Event::Key(key) => app.on_key(key),
+                Event::Mouse(mouse) => app.on_mouse(mouse),
+                _ => {}
+            }
+            timeout = Duration::ZERO;
+        }
+    }
+    Ok(())
+}

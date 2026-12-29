@@ -48,7 +48,7 @@ RUN sudo chown mcadmin:mcadmin /home/mcadmin/.bashrc
 
 COPY /configs/fastfetch/config.jsonc /home/mcadmin/.config/fastfetch/config.jsonc
 COPY /configs/fastfetch/minecraft_logo.ansi /home/mcadmin/.config/fastfetch/minecraft_logo.ansi
-RUN sudo chown -R mcadmin:mcadmin /home/mcadmin/.config/fastfetch
+RUN sudo chown -R mcadmin:mcadmin /home/mcadmin/.config
 
 # Copy server manager cli
 COPY /mcserv/target/release/mcserv /usr/local/bin/mcserv
@@ -56,11 +56,12 @@ RUN sudo chown mcadmin:mcadmin /usr/local/bin/mcserv
 RUN sudo chmod +x /usr/local/bin/mcserv
 
 # Setup skeleton server
-RUN mkdir /home/mcadmin/mcserver
+RUN install -d -o mcadmin -g mcadmin /home/mcadmin/mcserver
 WORKDIR /home/mcadmin/mcserver
 
 # Configure SSH (key login only, the public key is copied in by 'just containerize')
-RUN printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n' > /etc/ssh/sshd_config.d/00-mcserv.conf
+# Every SSH login gets the mcserv TUI and nothing else, for a shell use 'just containerize' on the host
+RUN printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nForceCommand /usr/local/bin/mcserv\nDisableForwarding yes\n' > /etc/ssh/sshd_config.d/00-mcserv.conf
 RUN mkdir -p /run/sshd
 
 # Run sshd in the foreground, which keeps the container running
