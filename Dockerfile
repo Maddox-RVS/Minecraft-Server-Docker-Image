@@ -59,5 +59,9 @@ RUN sudo chmod +x /usr/local/bin/mcserv
 RUN mkdir /home/mcadmin/mcserver
 WORKDIR /home/mcadmin/mcserver
 
-# Keep container running
-CMD ["sleep", "infinity"]
+# Configure SSH (key login only, the public key is copied in by 'just containerize')
+RUN printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n' > /etc/ssh/sshd_config.d/00-mcserv.conf
+RUN mkdir -p /run/sshd
+
+# Run sshd in the foreground, which keeps the container running
+CMD ["/usr/sbin/sshd", "-D", "-e"]
