@@ -57,6 +57,9 @@ containerize action="start":
         docker compose up -d
 
         if [ ! -f "$key" ]; then
+            if ! container_keys | grep ' mcserv$' > /dev/null; then
+                echo "No SSH keys found on this machine or in the container, so a new key pair is needed."
+            fi
             keygen
         elif ! container_has_key; then
             echo "The container doesn't have your public key, so a new key pair is needed."
