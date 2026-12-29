@@ -90,6 +90,16 @@ pub fn socket_path() -> Result<PathBuf> {
     Ok(home_dir()?.join(".mcserv.sock"))
 }
 
+/// Copies the contents of a file to a new or existing file, and returns the number of bytes.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be opened, read or written.
+pub fn copy_file(from: &Path, to: &Path) -> std::io::Result<u64> {
+    // Unlike this, `fs::copy` also copies the permissions, which fails on drives that have none
+    std::io::copy(&mut fs::File::open(from)?, &mut fs::File::create(to)?)
+}
+
 /// Replaces the contents of a file in one step, so that it is never left half written.
 ///
 /// Missing parent folders are created.

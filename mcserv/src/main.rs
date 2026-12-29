@@ -8,6 +8,7 @@ pub mod addons;
 pub mod client;
 pub mod protocol;
 pub mod provisioner;
+pub mod schedule;
 pub mod server;
 pub mod service;
 pub mod stats;

@@ -1,11 +1,11 @@
 # Build the server manager here, so it always matches the processor it runs on. This Debian release
 # is older than the Ubuntu below, which the finished program needs to run there.
 FROM rust:1-trixie AS builder
-ARG TARGETARCH
+ARG TARGETARCH TARGETVARIANT
 WORKDIR /build
 COPY mcserv/Cargo.toml mcserv/Cargo.lock ./
 COPY mcserv/src ./src
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,id=mcserv-target-${TARGETARCH},target=/build/target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked --mount=type=cache,id=mcserv-target-${TARGETARCH}${TARGETVARIANT},target=/build/target \
     cargo build --release --locked && cp target/release/mcserv /usr/local/bin/mcserv
 
 # Base image
@@ -43,7 +43,15 @@ RUN gpg --dearmor < /tmp/adoptium.key > /etc/apt/trusted.gpg.d/adoptium.gpg
 RUN rm /tmp/adoptium.key
 RUN . /etc/os-release && echo "deb https://packages.adoptium.net/artifactory/deb ${VERSION_CODENAME} main" > /etc/apt/sources.list.d/adoptium.list
 RUN sudo apt update
-RUN sudo apt install -y temurin-8-jdk temurin-17-jdk temurin-21-jdk temurin-25-jdk
+# Not every processor type has every Temurin version. Ubuntu's own packages fill the gaps, and a
+# version that neither has is left out.
+RUN set -e; for version in 8 17 21 25; do \
+        for package in temurin-$version-jdk openjdk-$version-jre-headless none; do \
+            if [ $package = none ]; then echo "Java $version isn't available for this processor"; \
+            elif apt-get install --simulate $package > /dev/null 2>&1; then apt install -y $package; break; fi; \
+        done; \
+    done; \
+    ls /usr/lib/jvm/*/bin/java
 RUN rm -rf /var/lib/apt/lists/*
 
 # Accented letters and symbols work everywhere
@@ -73,6 +81,6 @@ RUN mkdir -p /run/sshd && /usr/sbin/sshd -t
 
 # Copy server manager and what starts it
 COPY --from=builder /usr/local/bin/mcserv /usr/local/bin/mcserv
-COPY /configs/container/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY --chmod=755 /configs/container/entrypoint.sh /configs/container/add-key /usr/local/bin/
 
 CMD ["/usr/local/bin/entrypoint.sh"]

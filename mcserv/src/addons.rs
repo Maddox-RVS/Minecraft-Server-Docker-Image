@@ -13,7 +13,7 @@ use serde_json::Value;
 use zip::ZipArchive;
 
 use crate::provisioner::cfgmaker::JarType;
-use crate::server::server_dir;
+use crate::server::{copy_file, server_dir};
 
 /// The maximum number of bytes read from a description file inside a jar.
 const MAX_DESCRIPTION: u64 = 1024 * 1024;
@@ -173,7 +173,7 @@ pub fn install(upload: &Path, jar_type: JarType) -> Result<Addon> {
     fs::create_dir_all(&dir)?;
     crate::worlds::archive::ensure_space(&dir, addon.size)?;
     let part = dir.join(format!(".{}.part", addon.file));
-    let copied = fs::copy(upload, &part).context("could not copy the file")?;
+    let copied = copy_file(upload, &part).context("could not copy the file")?;
     if copied != addon.size {
         fs::remove_file(&part).ok();
         bail!("the upload changed while it was being copied, try again");

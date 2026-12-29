@@ -17,11 +17,19 @@ if [ "$gid" -ne 0 ] && [ "$gid" -ne "$(id -g mcadmin)" ]; then
 fi
 for volume in "$home/mcserver" "$home/backups"; do
     if [ "$(stat -c %u "$volume")" -ne "$(id -u mcadmin)" ]; then
-        chown mcadmin:mcadmin "$volume"
+        # Docker Desktop and some drives don't keep owners, there it only matters that writing works
+        chown mcadmin:mcadmin "$volume" 2>/dev/null || true
+    fi
+    if ! setpriv --reuid mcadmin --regid mcadmin --init-groups test -w "$volume"; then
+        echo "The container can't write to the ${volume##*/} folder. Check its permissions on this machine." >&2
+        exit 1
     fi
 done
 chown mcadmin:mcadmin /srv/transfer/upload /srv/transfer/download
 
+if [ ! -s "$home/.ssh/authorized_keys" ]; then
+    echo "No SSH key can log in yet. Allow yours with: docker compose exec mcserver add-key \"<text of your .pub file>\""
+fi
 /usr/sbin/sshd -D -e &
 
 cd "$home"

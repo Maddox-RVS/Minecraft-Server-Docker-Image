@@ -5,6 +5,7 @@ use super::popup::{Choice, Confirm, Entry, Input, InputKind, Menu, NewWorldForm,
 use crate::addons;
 use crate::protocol::{Command, Phase, Tone, UploadKind};
 use crate::provisioner::cfgmaker::JarType;
+use crate::schedule::ClockTime;
 use crate::server::players::List;
 use crate::server::properties;
 use crate::worlds::archive::size_text;
@@ -92,8 +93,8 @@ pub enum Act {
     World(String),
     /// The button that makes a backup.
     BackUp,
-    /// The time between automatic backups.
-    BackupTimer,
+    /// The times of day for automatic backups.
+    BackupTimes,
     /// The number of backups to keep.
     BackupKeep,
     /// The backup with this file name.
@@ -107,19 +108,6 @@ pub enum Act {
     /// The line that shows or hides the advanced settings.
     Advanced,
 }
-
-/// The choices for the time between automatic backups, in minutes, with their labels.
-pub const TIMERS: [(u64, &str); 9] = [
-    (0, "Off"),
-    (30, "Every 30 minutes"),
-    (60, "Every hour"),
-    (120, "Every 2 hours"),
-    (360, "Every 6 hours"),
-    (720, "Every 12 hours"),
-    (1440, "Every day"),
-    (4320, "Every 3 days"),
-    (10080, "Every week"),
-];
 
 /// The common settings: the name of the option, its label and a hint.
 pub const COMMON: [(&str, &str, &str); 14] = [
@@ -203,7 +191,7 @@ pub fn items(app: &App) -> Vec<Act> {
         }
         Tab::Backups => {
             let backups = snapshot.backups.iter().map(|backup| Act::Backup(backup.file.clone()));
-            [Act::BackUp, Act::BackupTimer, Act::BackupKeep].into_iter().chain(backups).collect()
+            [Act::BackUp, Act::BackupTimes, Act::BackupKeep].into_iter().chain(backups).collect()
         }
         Tab::Addons if addons::folder(jar_type(app)).is_none() => vec![],
         Tab::Addons => {
@@ -234,7 +222,7 @@ pub fn act(app: &mut App, act: Act, step: isize) {
         let reason = app.snapshot.config_error.clone();
         return app.show(Tone::Bad, reason.unwrap_or_else(|| "Still loading, one moment".into()));
     }
-    let adjustable = matches!(act, Act::BackupTimer | Act::BackupKeep | Act::Property(_));
+    let adjustable = matches!(act, Act::BackupKeep | Act::Property(_));
     if step != 0 && !adjustable {
         return;
     }
@@ -277,7 +265,8 @@ pub fn act(app: &mut App, act: Act, step: isize) {
         Act::World(name) => world_menu(app, &name),
 
         Act::BackUp => app.send(Command::BackUp),
-        Act::BackupTimer | Act::BackupKeep => change_backups(app, act == Act::BackupTimer, step),
+        Act::BackupTimes => times_menu(app),
+        Act::BackupKeep => change_keep(app, step),
         Act::Backup(file) => backup_menu(app, &file),
 
         Act::UploadAddon => app.popups.push(Popup::Upload(UploadPopup::new(UploadKind::Addon))),
@@ -473,29 +462,31 @@ fn backup_menu(app: &mut App, file: &str) {
     app.popups.push(Popup::Menu(Menu { title: "Backup".into(), lines, entries, selected: 0 }));
 }
 
-/// Changes the timer or the number of backups, or opens a popup for it if `step` is 0.
-fn change_backups(app: &mut App, timer: bool, step: isize) {
+/// Opens the menu of the backup times, or the popup that adds the first one.
+fn times_menu(app: &mut App) {
+    let hint = format!("For example 4 am or 6:00 am, 6:30 pm. It is now {}.", app.snapshot.clock);
+    let add = Input::popup("Back up every day at", &hint, "", InputKind::BackupTimes);
+    let times = app.snapshot.config.as_ref().map(|config| config.backups.times.clone()).unwrap_or_default();
+    if times.is_empty() {
+        return app.popups.push(add);
+    }
+    let remove = |time: ClockTime| Entry::new(&format!("Remove {time}"), Choice::Send(Command::RemoveBackupTime(time)));
+    let mut entries = vec![Entry::new("Add a time", Choice::Open(Box::new(add)))];
+    entries.extend(times.into_iter().map(remove));
+    let lines = vec![format!("It is now {}.", app.snapshot.clock)];
+    app.popups.push(Popup::Menu(Menu { title: "Daily backups".into(), lines, entries, selected: 0 }));
+}
+
+/// Changes the number of backups to keep, or opens a popup for it if `step` is 0.
+fn change_keep(app: &mut App, step: isize) {
     let Some(config) = &mut app.snapshot.config else { return };
-    let backups = &mut config.backups;
-    if timer && step == 0 {
-        let keep = backups.keep;
-        let selected = TIMERS.iter().position(|(every, _)| *every == backups.every).unwrap_or(0);
-        let entries = TIMERS
-            .iter()
-            .map(|(every, label)| Entry::new(label, Choice::Send(Command::SetBackups { every: *every, keep })))
-            .collect();
-        return app.popups.push(Popup::Menu(Menu { title: "Automatic backups".into(), lines: vec![], entries, selected }));
-    }
-    if timer {
-        let index = TIMERS.iter().position(|(every, _)| *every == backups.every).unwrap_or(0);
-        backups.every = TIMERS[(index as isize + step).clamp(0, TIMERS.len() as isize - 1) as usize].0;
-    } else if step == 0 {
-        let value = backups.keep.to_string();
+    let keep = &mut config.backups.keep;
+    if step == 0 {
+        let value = keep.to_string();
         return app.popups.push(Input::popup("Backups to keep", "A number from 1 to 100", &value, InputKind::BackupKeep));
-    } else {
-        backups.keep = backups.keep.saturating_add_signed(step).clamp(1, 100);
     }
-    let command = Command::SetBackups { every: backups.every, keep: backups.keep };
+    *keep = keep.saturating_add_signed(step).clamp(1, 100);
+    let command = Command::SetBackupKeep(*keep);
     app.send(command);
 }
 

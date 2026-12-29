@@ -15,7 +15,7 @@ services:
     # Long enough for Minecraft to save its world
     stop_grace_period: 3m
 
-    # The ports and RAM are set in .env
+    # The ports, RAM and time zone are set in .env
     mem_limit: ${RAM:-6G}
     memswap_limit: ${RAM:-6G}
     environment:
@@ -27,5 +27,6 @@ services:
       - "${SSH_PORT:-2200}:22"
 
     volumes:
-      - ./mcserver:/home/mcadmin/mcserver
-      - ./backups:/home/mcadmin/backups
+      # The z gives the container access on systems with SELinux, others ignore it
+      - ./mcserver:/home/mcadmin/mcserver:z
+      - ./backups:/home/mcadmin/backups:z

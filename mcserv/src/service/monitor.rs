@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use jiff::tz::TimeZone;
+
 use super::commands::{FIRST_PROPERTIES, HIDDEN_PROPERTIES};
 use super::jobs::{Needs, container_memory, java_memory, mark_played, was_played};
 use super::{Service, State};
@@ -12,6 +14,7 @@ use crate::addons;
 use crate::protocol::{Phase, Tone};
 use crate::provisioner::cfgmaker::JarType;
 use crate::provisioner::jarinstaller;
+use crate::schedule::{self, ClockTime};
 use crate::server::log::{self, LogFollower};
 use crate::server::{backups_dir, ping, players, properties, server_dir, session, state_dir, worlds_dir};
 use crate::stats::Sampler;
@@ -292,24 +295,37 @@ impl Service {
 
 // ---- Backups ----
 
-/// Returns the seconds until the next automatic backup, or `None` if the timer is off.
+/// Returns the seconds until the next automatic backup, or `None` if there are no times for it.
 ///
-/// `every` is the time between backups in minutes.
-fn next_backup(every: u64) -> Option<i64> {
-    let last = fs::read_to_string(state_dir().ok()?.join("last-backup")).ok();
-    let last: i64 = last.and_then(|text| text.trim().parse().ok()).unwrap_or(0);
-    let now = jiff::Timestamp::now().as_second();
-    // A time in the future comes from a clock that was set back
-    let last = if last > now { 0 } else { last };
-    (every > 0).then(|| (last + every as i64 * 60 - now).max(0))
+/// The result is 0 from the moment that a backup is due until one is made, so a time that passes
+/// while the container is off or a job is in progress is not lost.
+pub fn next_backup(times: &[ClockTime]) -> Option<u64> {
+    let now = jiff::Timestamp::now();
+    let next = schedule::next_moment(times, last_backup().unwrap_or(now), &TimeZone::system())?;
+    Some(next.as_second().saturating_sub(now.as_second()).max(0) as u64)
+}
+
+/// Returns when a backup was last made or skipped, according to the time that
+/// [`Service::note_backup_time`] recorded.
+///
+/// Returns `None` if nothing is recorded, or the recorded time is in the future because the clock
+/// was set back.
+fn last_backup() -> Option<jiff::Timestamp> {
+    let text = fs::read_to_string(state_dir().ok()?.join("last-backup")).ok()?;
+    let last = jiff::Timestamp::from_second(text.trim().parse().ok()?).ok()?;
+    (last <= jiff::Timestamp::now()).then_some(last)
 }
 
 /// Starts an automatic backup when it is due and nothing else is in progress.
 ///
 /// An unchanged world is skipped.
 fn back_up_if_due(service: &Arc<Service>) {
-    let every = service.state().config.as_ref().map_or(0, |config| config.backups.every);
-    if next_backup(every) != Some(0) || service.is_stopping() {
+    if last_backup().is_none() {
+        service.note_backup_time().ok(); // the times count from now
+        return;
+    }
+    let times = service.state().config.as_ref().map(|config| config.backups.times.clone()).unwrap_or_default();
+    if next_backup(&times) != Some(0) || service.is_stopping() {
         return;
     }
     {
@@ -320,13 +336,17 @@ fn back_up_if_due(service: &Arc<Service>) {
         }
     }
     let Ok(world) = service.active_world() else { return };
-    if worlds::exists(&world).unwrap_or(false) && was_played(&world) {
+    let exists = worlds::exists(&world).unwrap_or(false);
+    if exists && was_played(&world) {
         if let Err(error) = service.begin_backup() {
             service.say(Tone::Bad, format!("The automatic backup couldn't start: {error:#}"));
             service.note_backup_time().ok();
         }
     } else {
-        service.note_backup_time().ok(); // there is nothing new to save
+        service.note_backup_time().ok();
+        if exists {
+            service.say(Tone::Info, "Skipped the daily backup, nobody played since the last one");
+        }
     }
 }
 
@@ -397,7 +417,7 @@ pub fn refresh(service: &Service) {
     let addons = server.as_ref().map(|server| addons::list(server.jar_type)).unwrap_or_default();
     let uploads = service.scan_uploads();
     let downloads = service.watch_downloads();
-    let next_backup = next_backup(config.map_or(0, |config| config.backups.every)).map(|seconds| seconds as u64);
+    let next_backup = next_backup(config.as_ref().map_or(&[], |config| &config.backups.times));
 
     let mut state = service.state();
     let phase = state.phase();
@@ -419,6 +439,7 @@ pub fn refresh(service: &Service) {
     snapshot.active_world = active;
     snapshot.backups = backups;
     snapshot.next_backup = next_backup;
+    snapshot.clock = schedule::clock();
     snapshot.addons = addons;
     snapshot.uploads = uploads;
     snapshot.downloads = downloads;

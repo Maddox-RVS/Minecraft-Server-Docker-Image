@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::server::staging_dir;
+use crate::server::{copy_file, staging_dir};
 
 /// Whether the container is stopping, which ends all work in this module.
 pub static CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -180,7 +180,7 @@ pub fn copy_folder(from: &Path, to: &Path, mut progress: impl FnMut(u64)) -> Res
                 if copied.get(&entry.path) == Some(&before) {
                     return Ok(None);
                 }
-                let size = fs::copy(&entry.path, &target)?;
+                let size = copy_file(&entry.path, &target)?;
                 Ok(Some((before, size, state()? != before)))
             });
             match copy {

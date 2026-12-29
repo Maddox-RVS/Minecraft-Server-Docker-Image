@@ -11,6 +11,7 @@ use super::widgets::*;
 use crate::protocol::{Command, Review, UploadKind};
 use crate::provisioner::Version;
 use crate::provisioner::cfgmaker::JarType;
+use crate::schedule::parse_times;
 use crate::server::players::List;
 use crate::worlds::archive::size_text;
 use crate::worlds::{self, NewWorld, WorldKind};
@@ -321,15 +322,18 @@ impl Menu {
     fn draw(&self, buffer: &mut Buffer, area: Rect) -> Targets {
         let notes: Vec<String> = self.lines.iter().flat_map(|line| wrap(line, 42)).collect();
         let gap = u16::from(!notes.is_empty());
-        let height = (notes.len() + self.entries.len()) as u16 + gap + 4;
+        let fixed = notes.len() as u16 + gap + 4;
+        let rows = (self.entries.len() as u16).min(area.height.saturating_sub(fixed)).max(1);
+        let height = rows + fixed;
         let inner = window(buffer, area, 48, height, &self.title);
         for (index, line) in notes.iter().enumerate() {
             text(buffer, inner.x, inner.y + 1 + index as u16, inner.width, line, MUTED, false);
         }
         let first = inner.y + 1 + notes.len() as u16 + gap;
         let mut targets = vec![];
-        for (index, entry) in self.entries.iter().enumerate() {
-            let line = Rect::new(inner.x - 2, first + index as u16, inner.width + 4, 1);
+        let hidden = (self.selected + 1).saturating_sub(rows.into());
+        for (index, entry) in self.entries.iter().enumerate().skip(hidden).take(rows.into()) {
+            let line = Rect::new(inner.x - 2, first + (index - hidden) as u16, inner.width + 4, 1);
             let focused = index == self.selected;
             row(buffer, line, focused);
             let color = match entry {
@@ -341,6 +345,7 @@ impl Menu {
             text(buffer, line.x + 2, line.y, line.width - 3, &entry.label, color, focused);
             targets.push((line, index));
         }
+        scrollbar(buffer, Rect::new(inner.x, first, inner.width + 2, rows), hidden, self.entries.len());
         targets
     }
 }
@@ -407,6 +412,8 @@ pub enum InputKind {
     AddPlayer,
     /// The new name for the world with this name.
     RenameWorld(String),
+    /// The times of day to add for automatic backups.
+    BackupTimes,
     /// The number of backups to keep.
     BackupKeep,
     /// The value of this option in `server.properties`.
@@ -450,7 +457,7 @@ impl Input {
                 self.value.pop();
                 self.error = None;
             }
-            KeyCode::Enter => match self.command(app) {
+            KeyCode::Enter => match self.command() {
                 Ok(command) => {
                     self.sent = Some(command.clone());
                     app.send(command);
@@ -467,7 +474,7 @@ impl Input {
     /// # Errors
     ///
     /// Returns the message to show if the text is not valid.
-    fn command(&self, app: &App) -> Result<Command, String> {
+    fn command(&self) -> Result<Command, String> {
         let value = self.value.trim();
         Ok(match &self.kind {
             // A new player only gets on the whitelist. The list has switches for the rest.
@@ -481,10 +488,12 @@ impl Input {
                 worlds::check_name(value).map_err(|error| capitalized(&error.to_string()))?;
                 Command::RenameWorld { from: from.clone(), to: value.into() }
             }
+            InputKind::BackupTimes => {
+                Command::AddBackupTimes(parse_times(value).map_err(|error| capitalized(&error.to_string()))?)
+            }
             InputKind::BackupKeep => {
                 let keep = value.parse().ok().filter(|keep| (1..=100).contains(keep)).ok_or("Enter a number from 1 to 100")?;
-                let every = app.snapshot.config.as_ref().map_or(0, |config| config.backups.every);
-                Command::SetBackups { every, keep }
+                Command::SetBackupKeep(keep)
             }
             InputKind::Property(key) => Command::SetProperty { key: key.clone(), value: self.value.clone() },
         })

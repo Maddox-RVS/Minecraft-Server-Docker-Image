@@ -10,10 +10,12 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::Service;
 use super::jobs::{Needs, mark_played};
+use super::monitor::next_backup;
 use crate::addons;
 use crate::protocol::{Command, Phase, Tone};
 use crate::provisioner::cfgmaker::JarType;
 use crate::provisioner::jarinstaller;
+use crate::schedule::ClockTime;
 use crate::server::players::{self, List};
 use crate::server::{properties, server_dir, session, state_dir};
 use crate::worlds::{self, backups};
@@ -45,6 +47,9 @@ pub const FIRST_PROPERTIES: [(&str, &str); 8] = [
     ("online-mode", "true"),
 ];
 
+/// The maximum number of times of day for automatic backups.
+const MAX_BACKUP_TIMES: usize = 24;
+
 impl Service {
     /// Carries out a command.
     ///
@@ -73,15 +78,13 @@ impl Service {
             Command::ShowSnapshots { jar_type, shown } => {
                 self.change_config(|config| config.snapshots.set(jar_type, shown))
             }
-            Command::SetBackups { every, keep } => {
-                ensure!((1..=100).contains(&keep) && every <= 60 * 24 * 365, "that isn't a valid backup setting");
-                let before = self.state().config.as_ref().map(|config| config.backups.every);
-                self.change_config(|config| {
-                    config.backups.every = every;
-                    config.backups.keep = keep;
-                })?;
-                // A changed timer starts counting from now
-                if before != Some(every) { self.note_backup_time() } else { Ok(()) }
+            Command::AddBackupTimes(times) => self.add_backup_times(times),
+            Command::RemoveBackupTime(time) => {
+                self.change_config(|config| config.backups.times.retain(|kept| *kept != time))
+            }
+            Command::SetBackupKeep(keep) => {
+                ensure!((1..=100).contains(&keep), "that isn't a valid number of backups");
+                self.change_config(|config| config.backups.keep = keep)
             }
             Command::Console(command) => self.type_command(&command),
             Command::SetWhitelist(on) => self.set_whitelist(on),
@@ -126,6 +129,30 @@ impl Service {
             }
             Command::SetProperty { key, value } => self.set_property(&key, value),
         }
+    }
+
+    /// Adds times of day for automatic backups.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there would be more than [`MAX_BACKUP_TIMES`], or the settings cannot be
+    /// saved.
+    fn add_backup_times(&self, added: Vec<ClockTime>) -> Result<()> {
+        let current = self.state().config.as_ref().map(|config| config.backups.times.clone()).unwrap_or_default();
+        let mut times = [current.clone(), added.clone()].concat();
+        times.sort();
+        times.dedup();
+        ensure!(times.len() <= MAX_BACKUP_TIMES, "there can't be more than {MAX_BACKUP_TIMES} backup times");
+        // A new time that already passed today starts tomorrow. A backup that is due stays due.
+        if next_backup(&current) != Some(0) {
+            self.note_backup_time()?;
+        }
+        self.change_config(|config| {
+            let times = &mut config.backups.times;
+            times.extend(added);
+            times.sort();
+            times.dedup();
+        })
     }
 
     /// Selects a jar type, and a version that it offers.

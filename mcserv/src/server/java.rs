@@ -35,9 +35,10 @@ pub fn find_java(required: u32) -> Result<(u32, PathBuf)> {
         .context("no matching Java found")
 }
 
-/// Reads the version from a folder name such as `temurin-21-jdk-amd64`.
+/// Reads the version from a folder name such as `temurin-21-jdk-amd64` or `java-21-openjdk-armhf`.
 fn jdk_version(folder: &str) -> Option<u32> {
-    folder.strip_prefix("temurin-")?.split('-').next()?.parse().ok()
+    let version = folder.strip_prefix("temurin-").or_else(|| folder.strip_prefix("java-"))?;
+    version.split('-').next()?.parse().ok()
 }
 
 /// Returns the lowest installed version that is at least the required one.
@@ -61,6 +62,8 @@ mod tests {
     #[test]
     fn reads_jdk_folder_names() {
         assert_eq!(jdk_version("temurin-21-jdk-amd64"), Some(21));
+        assert_eq!(jdk_version("java-21-openjdk-armhf"), Some(21));
+        assert_eq!(jdk_version("java-1.21.0-openjdk-armhf"), None); // a link to the one above
         assert_eq!(jdk_version(".temurin-21-jdk-amd64.jinfo"), None);
     }
 }

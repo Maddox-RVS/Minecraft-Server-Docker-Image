@@ -9,7 +9,7 @@ use ratatui::style::Color;
 
 use super::app::{App, Target};
 use super::popup::{printable, sftp_address};
-use super::tabs::{self, Act, COMMON, Control, TIMERS, Tab, control};
+use super::tabs::{self, Act, COMMON, Control, Tab, control};
 use super::theme::*;
 use super::widgets::*;
 use crate::addons;
@@ -621,28 +621,34 @@ fn draw_backups(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
 
     let inner = panel(buffer, options, "Automatic backups");
     let rows = row_area(inner);
-    let lines = [Line::Item(Act::BackupTimer), Line::Item(Act::BackupKeep)];
-    let (every, keep) = app.snapshot.config.as_ref().map_or((0, 2), |config| (config.backups.every, config.backups.keep));
+    let lines = [Line::Item(Act::BackupTimes), Line::Item(Act::BackupKeep)];
+    let backups = app.snapshot.config.as_ref().map(|config| config.backups.clone()).unwrap_or_default();
+    let (count, keep) = (backups.times.len() as u64, backups.keep as u64);
+    let times = backups.times.iter().map(|time| time.to_string()).collect::<Vec<_>>().join(", ");
     // The scroll position belongs to the list of backups, not to these two rows
     let scroll = app.scroll[app.tab as usize];
     draw_list(app, buffer, Rect::new(rows.x, rows.y, rows.width, 2), &lines, |app, buffer, line, act, focused| {
+        let next = app.snapshot.next_backup.map(|left| format!("next in {}", duration(left))).unwrap_or_else(|| "Enter to set".into());
         let (label, value) = match act {
-            Act::BackupTimer => {
-                let label = TIMERS.iter().find(|(minutes, _)| *minutes == every).map(|(_, label)| label.to_string());
-                ("Timer", label.unwrap_or_else(|| format!("Every {every} minutes")))
-            }
+            Act::BackupTimes if count == 0 => ("Daily at", "Off".into()),
+            Act::BackupTimes if times.len() + 16 > usize::from(line.width) => ("Daily at", format!("{count} times")),
+            Act::BackupTimes => ("Daily at", times.clone()),
             _ => ("Keep", format!("{keep} per world")),
         };
         text(buffer, line.x + 2, line.y, 10, label, if focused { TEXT } else { MUTED }, focused);
-        chooser(buffer, line.x + 14, line.y, &value, focused);
-        if let (Act::BackupTimer, Some(left)) = (act, app.snapshot.next_backup) {
-            text_right(buffer, line.right() - 2, line.y, &format!("next in {}", duration(left)), FAINT, false);
+        if *act == Act::BackupKeep {
+            chooser(buffer, line.x + 14, line.y, &value, focused);
+        } else {
+            text(buffer, line.x + 14, line.y, line.width - 14, &value, TEXT, focused);
+            if value.len() + next.len() + 18 <= usize::from(line.width) {
+                text_right(buffer, line.right() - 2, line.y, &next, FAINT, false);
+            }
         }
     });
     app.scroll[app.tab as usize] = scroll;
-    let covers = match every {
-        0 => format!("Tip: a daily timer would cover about {}", period(1440 * keep as u64)),
-        _ => format!("{keep} backup{} about {}", if keep == 1 { " covers" } else { "s cover" }, period(every * keep as u64)),
+    let covers = match count {
+        0 => format!("Tip: one time a day would cover about {}", period(1440 * keep)),
+        _ => format!("{keep} backup{} about {}", if keep == 1 { " covers" } else { "s cover" }, period(1440 * keep / count)),
     };
     text(buffer, inner.x, rows.y + 2, inner.width, &covers, FAINT, false);
 
@@ -1153,5 +1159,36 @@ mod tests {
         assert!(screen.contains("99.1") && screen.contains("99.0") && !screen.contains("99.2"));
         press(&mut app, &[KeyCode::Enter]);
         assert!(matches!(&app.last_sent, Some(Command::SetVersion(version)) if version == "99.1"));
+    }
+
+    #[test]
+    fn backup_times_are_added_and_removed() {
+        let mut app = app();
+        app.tab = Tab::Backups;
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        app.on_paste("25:00");
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(render(&mut app, 64, 20).contains("isn't a time") && app.working == 0);
+        press(&mut app, &[KeyCode::Backspace; 5]);
+        app.on_paste("4:00, 6pm");
+        press(&mut app, &[KeyCode::Enter]);
+        let Some(Command::AddBackupTimes(times)) = app.last_sent.clone() else { panic!("nothing was sent") };
+        app.on_message(Message::Done(Command::AddBackupTimes(times.clone()), Ok(())));
+        assert!(app.popups.is_empty());
+
+        app.snapshot.config.as_mut().unwrap().backups.times = times.clone();
+        assert!(render(&mut app, 64, 20).contains("4:00 AM, 6:00 PM"));
+        press(&mut app, &[KeyCode::Enter, KeyCode::End, KeyCode::Down, KeyCode::Down]);
+        assert!(render(&mut app, 64, 20).contains("Remove 6:00 PM"));
+        press(&mut app, &[KeyCode::Enter]);
+        assert_eq!(app.last_sent, Some(Command::RemoveBackupTime(times[1])));
+
+        // The menu scrolls if there are more times than rows
+        let many = (0..24).map(|hour| format!("{hour}:00").parse().unwrap()).collect();
+        app.snapshot.config.as_mut().unwrap().backups.times = many;
+        assert!(render(&mut app, 64, 20).contains("24 times"));
+        press(&mut app, &[KeyCode::Enter, KeyCode::Up]);
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("Remove 11:00 PM") && !screen.contains("Add a time"), "{screen}");
     }
 }

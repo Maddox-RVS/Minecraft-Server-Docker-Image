@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::Version;
+use crate::schedule::ClockTime;
 use crate::server::{state_dir, write_file};
 
 /// The settings that are kept in `config.toml`.
@@ -49,15 +50,15 @@ pub struct SnapshotConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackupConfig {
-    /// The minutes between automatic backups, or 0 to turn them off.
-    pub every: u64,
+    /// The times of day to back up at, in order. Automatic backups are off if there are none.
+    pub times: Vec<ClockTime>,
     /// The number of backups to keep per world.
     pub keep: usize,
 }
 
 impl Default for BackupConfig {
     fn default() -> Self {
-        Self { every: 0, keep: 2 }
+        Self { times: vec![], keep: 2 }
     }
 }
 
@@ -120,7 +121,7 @@ pub fn config_path() -> Result<PathBuf> {
 
 /// Reads the settings file, or returns `None` if it does not exist.
 ///
-/// The number of backups to keep is raised to 1 if it is lower.
+/// The number of backups to keep is raised to 1 if it is lower, and the backup times are sorted.
 ///
 /// # Errors
 ///
@@ -134,6 +135,8 @@ pub fn load_config() -> Result<Option<Config>> {
     let mut config: Config =
         toml::from_str(&text).with_context(|| format!("invalid config in {}", path.display()))?;
     config.backups.keep = config.backups.keep.max(1);
+    config.backups.times.sort();
+    config.backups.times.dedup();
     Ok(Some(config))
 }
 
@@ -170,7 +173,7 @@ mod tests {
     fn config_survives_a_round_trip() {
         let mut config: Config = toml::from_str("[server]\nversion = \"26.4.1\"\njar_type = \"paper\"").unwrap();
         config.snapshots.set(JarType::Paper, true);
-        config.backups.every = 60;
+        config.backups.times = crate::schedule::parse_times("4:00, 16:30").unwrap();
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
         assert!(config.snapshots.get(JarType::Paper) && !config.snapshots.get(JarType::Vanilla));
@@ -180,7 +183,8 @@ mod tests {
     fn missing_options_use_defaults() {
         let config: Config = toml::from_str("[server]\nversion = \"1.21.11\"").unwrap();
         assert_eq!(config.server.jar_type, JarType::Vanilla);
-        assert_eq!(config.backups, BackupConfig { every: 0, keep: 2 });
+        assert_eq!(config.backups, BackupConfig { times: vec![], keep: 2 });
+        assert!(toml::from_str::<BackupConfig>("times = [\"25:00\"]").is_err());
     }
 
     #[test]

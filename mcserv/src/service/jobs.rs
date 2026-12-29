@@ -21,7 +21,7 @@ use crate::provisioner::cfgmaker::{self, Config, JarType, ServerConfig};
 use crate::provisioner::jarinstaller::{self, InstalledJar};
 use crate::provisioner::{find_download, paper};
 use crate::server::log::{self, LogFollower};
-use crate::server::{java, log4shell, properties, server_dir, session, state_dir, transfer_dir, write_file};
+use crate::server::{copy_file, java, log4shell, properties, server_dir, session, state_dir, transfer_dir, write_file};
 use crate::worlds::{self, LastUsed, archive, backups, import};
 
 /// How long the server can take to stop.
@@ -784,7 +784,7 @@ impl Service {
             service.hold_downloads();
             let part = folder.join(format!("{name}.part"));
             fs::remove_file(&part).ok();
-            let result = fs::copy(&source, &part).and_then(|_| fs::rename(&part, folder.join(&name)));
+            let result = copy_file(&source, &part).and_then(|_| fs::rename(&part, folder.join(&name)));
             service.start_download_timer();
             result.context("could not copy the backup")?;
             Ok(format!("{name} is ready in the download folder"))
@@ -957,7 +957,7 @@ impl Service {
         state.changed |= state.phase() != Phase::Stopped;
     }
 
-    /// Records the current time as that of the last backup.
+    /// Records the current time as that of the last backup, so that earlier backup times are done.
     ///
     /// # Errors
     ///
@@ -1059,7 +1059,11 @@ pub fn container_memory() -> u64 {
         Some(kilobytes * 1024)
     };
     let machine = machine().unwrap_or(2 << 30);
-    let limit = fs::read_to_string("/sys/fs/cgroup/memory.max").ok().and_then(|text| text.trim().parse().ok());
+    // The second path is the one of cgroup v1, which hosts with an older kernel or setup use
+    let limit = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
+        .iter()
+        .find_map(|path| fs::read_to_string(path).ok())
+        .and_then(|text| text.trim().parse().ok());
     limit.unwrap_or(u64::MAX).min(machine)
 }
 
@@ -1082,7 +1086,10 @@ fn is_saved(line: &str) -> bool {
 
 /// Returns how many processes in the container were killed because it ran out of memory.
 fn memory_kills() -> u64 {
-    let events = fs::read_to_string("/sys/fs/cgroup/memory.events").unwrap_or_default();
+    let events = ["/sys/fs/cgroup/memory.events", "/sys/fs/cgroup/memory/memory.oom_control"]
+        .iter()
+        .find_map(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default();
     let count = events.lines().find_map(|line| line.strip_prefix("oom_kill "));
     count.and_then(|count| count.trim().parse().ok()).unwrap_or(0)
 }

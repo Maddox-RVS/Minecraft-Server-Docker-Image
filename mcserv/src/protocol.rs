@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::addons::Addon;
 use crate::provisioner::Version;
 use crate::provisioner::cfgmaker::{Config, JarType, ServerConfig};
+use crate::schedule::ClockTime;
 use crate::server::ping::Players;
 use crate::server::players::{List, Player};
 use crate::stats::Stats;
@@ -128,13 +129,12 @@ pub enum Command {
     DownloadWorld(String),
     /// Backs up the active world.
     BackUp,
-    /// Changes the settings for automatic backups.
-    SetBackups {
-        /// The minutes between backups, or 0 to turn automatic backups off.
-        every: u64,
-        /// The number of backups to keep per world.
-        keep: usize,
-    },
+    /// Adds times of day at which the active world is backed up.
+    AddBackupTimes(Vec<ClockTime>),
+    /// Removes a time of day for backups.
+    RemoveBackupTime(ClockTime),
+    /// Changes the number of backups to keep per world.
+    SetBackupKeep(usize),
     /// Replaces the active world with one of its backups.
     LoadBackup(String),
     /// Deletes a backup of the active world.
@@ -301,8 +301,10 @@ pub struct Snapshot {
     pub active_world: String,
     /// The backups of the active world, newest first.
     pub backups: Vec<Backup>,
-    /// The seconds until the next automatic backup, or `None` if the timer is off.
+    /// The seconds until the next automatic backup, or `None` if there are no times for it.
     pub next_backup: Option<u64>,
+    /// The current time and time zone of the service, which the backup times refer to.
+    pub clock: String,
     /// The installed plugins or mods.
     pub addons: Vec<Addon>,
     /// The contents of the upload folder.

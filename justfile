@@ -19,14 +19,26 @@ containerize action="start" *args:
             'RAM=6G' > .env
         echo "Created .env with the default ports and RAM"
     fi
-    ssh_port=$(sed -n 's/^SSH_PORT=//p' .env | tail -1 | tr -d "\"' ")
+    ssh_port=$(sed -n 's/^SSH_PORT=//p' .env | tail -1 | tr -d "\"' \r")
     ssh_port="${ssh_port:-2200}"
 
-    # Backups are named after the time on this machine, not UTC
-    if [ -z "${TZ:-}" ]; then
-        TZ=$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p')
+    # Backup times and names use this machine's time zone
+    if ! grep -q '^TZ=' .env; then
+        zone=$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p')
+        if [ -z "$zone" ]; then
+            zone=$(cat /etc/timezone 2>/dev/null || true)
+        fi
+        if [ -z "$zone" ]; then
+            zone=UTC
+            echo "Couldn't find this machine's time zone. Set TZ in .env, for example to Europe/London."
+        fi
+        printf '%s\n' '' '# The time zone for backup times, such as America/New_York' "TZ=$zone" >> .env
     fi
-    export TZ="${TZ:-UTC}"
+    # The value in .env counts, not one from this shell
+    unset TZ
+
+    # Keeps Git Bash on Windows from rewriting paths inside the container
+    export MSYS_NO_PATHCONV=1
 
     is_running() {
         [ -n "$(docker compose ps -q --status running mcserver)" ]
@@ -49,20 +61,6 @@ containerize action="start" *args:
         local fingerprint
         fingerprint=$(ssh-keygen -lf "$key" | cut -d' ' -f2)
         container_keys | ssh-keygen -lf - 2>/dev/null | grep -F "$fingerprint" > /dev/null
-    }
-
-    # Add a public key from stdin to the container, replacing the ones with the same name
-    install_key() {
-        docker compose exec -T -u mcadmin mcserver bash -c '
-            set -e
-            umask 077
-            keys=/home/mcadmin/.ssh/authorized_keys
-            mkdir -p /home/mcadmin/.ssh
-            touch "$keys"
-            new=$(cat)
-            { NAME="$1" awk "{ name = \$0; sub(/^[^ ]+ [^ ]+ ?/, \"\", name) } name != ENVIRON[\"NAME\"]" "$keys"; printf "%s\n" "$new"; } > "$keys.new"
-            mv "$keys.new" "$keys"
-        ' bash "$1"
     }
 
     # A new container has a new identity. ssh would refuse to connect until the old one is forgotten.
@@ -88,7 +86,7 @@ containerize action="start" *args:
         rm -f "$key.new" "$key.new.pub"
         ssh-keygen -q -t ed25519 -C mcserv -f "$key.new"
 
-        install_key mcserv < "$key.new.pub"
+        docker compose exec -T mcserver add-key < "$key.new.pub" > /dev/null
 
         mv "$key.new" "$key"
         mv "$key.new.pub" "$key.pub"
@@ -166,7 +164,7 @@ containerize action="start" *args:
             name="added-$(date +%s)"
             public="$(printf '%s' "$public" | cut -d' ' -f1,2) $name"
         fi
-        printf '%s\n' "$public" | install_key "$name"
+        printf '%s\n' "$public" | docker compose exec -T mcserver add-key > /dev/null
         echo "Added. That computer can now connect with: ssh -p $ssh_port mcadmin@<this machine's address>"
     elif [ "{{action}}" = "stop" ]; then
         docker compose stop
