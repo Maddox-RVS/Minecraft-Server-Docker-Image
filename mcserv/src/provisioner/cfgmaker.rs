@@ -1,3 +1,5 @@
+//! The settings file and the types in it.
+
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
@@ -8,37 +10,48 @@ use serde::{Deserialize, Serialize};
 use super::Version;
 use crate::server::{state_dir, write_file};
 
+/// The settings that are kept in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
+    /// The selected server software and version.
     pub server: ServerConfig,
+    /// The preview setting of each jar type.
     #[serde(default)]
     pub snapshots: SnapshotConfig,
+    /// The settings for automatic backups.
     #[serde(default)]
     pub backups: BackupConfig,
 }
 
+/// A kind of server software in a specific version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
+    /// The Minecraft version.
     pub version: String,
+    /// The kind of server software.
     #[serde(default)]
     pub jar_type: JarType,
 }
 
-/// Whether the version picker shows snapshots, remembered for each jar type.
+/// Whether the version picker shows previews of each jar type.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnapshotConfig {
+    /// Whether previews of Vanilla are shown.
     pub vanilla: bool,
+    /// Whether previews of Paper are shown.
     pub paper: bool,
+    /// Whether previews of Fabric are shown.
     pub fabric: bool,
 }
 
+/// When to back up automatically, and how many backups to keep.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackupConfig {
-    /// Minutes between automatic backups, zero turns them off.
+    /// The minutes between automatic backups, or 0 to turn them off.
     pub every: u64,
-    /// How many backups each world keeps.
+    /// The number of backups to keep per world.
     pub keep: usize,
 }
 
@@ -48,16 +61,21 @@ impl Default for BackupConfig {
     }
 }
 
+/// The kinds of server software.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JarType {
+    /// The original server from Mojang.
     #[default]
     Vanilla,
+    /// The Paper server, which runs plugins.
     Paper,
+    /// The Fabric server, which runs mods.
     Fabric,
 }
 
 impl JarType {
+    /// Every jar type, in the order they are shown.
     pub const ALL: &[JarType] = &[JarType::Vanilla, JarType::Paper, JarType::Fabric];
 }
 
@@ -72,6 +90,7 @@ impl fmt::Display for JarType {
 }
 
 impl SnapshotConfig {
+    /// Returns whether previews of a jar type are shown.
     pub fn get(&self, jar_type: JarType) -> bool {
         match jar_type {
             JarType::Vanilla => self.vanilla,
@@ -80,6 +99,7 @@ impl SnapshotConfig {
         }
     }
 
+    /// Sets whether previews of a jar type are shown.
     pub fn set(&mut self, jar_type: JarType, shown: bool) {
         match jar_type {
             JarType::Vanilla => self.vanilla = shown,
@@ -89,11 +109,22 @@ impl SnapshotConfig {
     }
 }
 
+/// Returns the path of the settings file.
+///
+/// # Errors
+///
+/// Returns an error if `HOME` is not set.
 pub fn config_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("config.toml"))
 }
 
-/// Reads the config, or returns `None` if it hasn't been created yet.
+/// Reads the settings file, or returns `None` if it does not exist.
+///
+/// The number of backups to keep is raised to 1 if it is lower.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or is not a valid config.
 pub fn load_config() -> Result<Option<Config>> {
     let path = config_path()?;
     if !path.exists() {
@@ -106,11 +137,20 @@ pub fn load_config() -> Result<Option<Config>> {
     Ok(Some(config))
 }
 
+/// Writes the settings to the settings file.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be written.
 pub fn save_config(config: &Config) -> Result<()> {
     write_file(&config_path()?, &toml::to_string_pretty(config)?)
 }
 
-/// Creates and saves the default config: the latest release, vanilla.
+/// Creates and saves the default settings, with the newest release of Vanilla.
+///
+/// # Errors
+///
+/// Returns an error if `versions` contains no release, or the config cannot be saved.
 pub fn generate_config(versions: &[Version]) -> Result<Config> {
     let latest = versions.iter().find(|version| !version.preview).context("Mojang lists no release versions")?;
     let config = Config {

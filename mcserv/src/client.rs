@@ -1,3 +1,5 @@
+//! The connection from the TUI to the background service.
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -7,13 +9,23 @@ use anyhow::{Context, Result, bail};
 use crate::protocol::{Request, Response};
 use crate::server::socket_path;
 
-/// A connection to the background service, which reconnects by itself when it's lost.
+/// A connection to the background service that opens itself again after a failure.
 #[derive(Default)]
 pub struct Client {
+    /// The open connection, or `None` before the first request and after a failure.
     stream: Option<BufReader<UnixStream>>,
 }
 
 impl Client {
+    /// Sends a request and waits for its response.
+    ///
+    /// The connection is opened when needed. After a failure it is closed, so the next request
+    /// opens a new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service cannot be reached, closes the connection, takes too long, or
+    /// sends an invalid response.
     pub fn request(&mut self, request: &Request) -> Result<Response> {
         let result = self.exchange(request);
         if result.is_err() {
@@ -22,6 +34,11 @@ impl Client {
         result
     }
 
+    /// Writes one request and reads one response over the current connection, opening it if needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if connecting, writing, reading or decoding fails.
     fn exchange(&mut self, request: &Request) -> Result<Response> {
         let stream = match &mut self.stream {
             Some(stream) => stream,

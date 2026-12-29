@@ -1,4 +1,4 @@
-//! Reads and writes server.properties, which uses Java's own escaping rules.
+//! Reading and writing `server.properties`, which follows the escaping rules of Java.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,11 +9,14 @@ use anyhow::{Context, Result};
 
 use super::write_file;
 
+/// The name of the options file in the server folder.
 pub const FILE_NAME: &str = "server.properties";
+/// The difficulties, in the order of their numbers in old versions.
 const DIFFICULTIES: [&str; 4] = ["peaceful", "easy", "normal", "hard"];
+/// The game modes, in the order of their numbers in old versions.
 const GAMEMODES: [&str; 4] = ["survival", "creative", "adventure", "spectator"];
 
-/// The options that pick from a fixed list.
+/// Returns the possible values of an option, or `None` if they are not limited to a list.
 pub fn choices(key: &str) -> Option<&'static [&'static str]> {
     match key {
         "difficulty" => Some(&DIFFICULTIES),
@@ -22,7 +25,7 @@ pub fn choices(key: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-/// Options that hold text, even when that text happens to be a number or "true".
+/// Returns whether an option holds text, even if its value looks like a number or a switch.
 pub fn is_text(key: &str) -> bool {
     const TEXT: [&str; 12] = [
         "motd", "server-name", "texture-pack", "resource-pack", "resource-pack-id", "resource-pack-prompt",
@@ -32,7 +35,11 @@ pub fn is_text(key: &str) -> bool {
     TEXT.contains(&key) || key.starts_with("management-server-") && !key.ends_with("-port") && !key.ends_with("-enabled")
 }
 
-/// Versions before 1.14 only understand numbers for difficulty and gamemode, newer ones use names.
+/// Returns a value of `difficulty` or `gamemode` in the notation of a version with this release
+/// date.
+///
+/// Versions before 1.14 use numbers and later ones use names. Values of other options are returned
+/// unchanged.
 pub fn native_value(key: &str, value: &str, released: &str) -> String {
     let Some(choices) = choices(key) else { return value.into() };
     let index = value.parse().ok().or_else(|| choices.iter().position(|choice| *choice == value));
@@ -43,7 +50,13 @@ pub fn native_value(key: &str, value: &str, released: &str) -> String {
     }
 }
 
-/// Reads a file's options in the order it lists them.
+/// Reads the options in the order the file lists them.
+///
+/// A missing file counts as an empty one.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read.
 pub fn read(server_dir: &Path) -> Result<Vec<(String, String)>> {
     let path = server_dir.join(FILE_NAME);
     match fs::read(&path) {
@@ -53,12 +66,17 @@ pub fn read(server_dir: &Path) -> Result<Vec<(String, String)>> {
     }
 }
 
+/// Returns the value of an option. If it is listed more than once, the last one counts.
 pub fn get<'a>(properties: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    // Java keeps the last one when an option is listed twice
+    // Java also keeps the last value of a repeated option
     properties.iter().rev().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
 }
 
-/// Changes some options and leaves the rest of the file alone.
+/// Changes some options and keeps the other lines of the file.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or written.
 pub fn write(server_dir: &Path, changes: &BTreeMap<String, String>) -> Result<()> {
     static CHANGING: Mutex<()> = Mutex::new(());
     let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -71,7 +89,7 @@ pub fn write(server_dir: &Path, changes: &BTreeMap<String, String>) -> Result<()
     write_file(&path, &updated(&current, changes))
 }
 
-/// Older versions write Latin-1 rather than UTF-8.
+/// Decodes the contents of a file as UTF-8, or as Latin-1 if it is not valid UTF-8.
 fn decode(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.into(),
@@ -79,10 +97,12 @@ fn decode(bytes: &[u8]) -> String {
     }
 }
 
+/// Reads every option in the contents of a file.
 fn parse(text: &str) -> Vec<(String, String)> {
     text.lines().filter_map(split_line).collect()
 }
 
+/// Splits a line into its key and value, or returns `None` for comments and empty lines.
 fn split_line(line: &str) -> Option<(String, String)> {
     let line = line.trim_start();
     if line.is_empty() || line.starts_with(['#', '!']) {
@@ -97,6 +117,7 @@ fn split_line(line: &str) -> Option<(String, String)> {
     Some((unescape(line[..end].trim_end()), unescape(line[end + 1..].trim_start())))
 }
 
+/// Replaces the escape sequences in a key or value with the characters they stand for.
 fn unescape(text: &str) -> String {
     let mut units: Vec<u16> = vec![];
     let mut characters = text.chars();
@@ -121,6 +142,7 @@ fn unescape(text: &str) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// Escapes a value so that Java reads it back unchanged.
 fn escape(value: &str) -> String {
     let mut text = String::new();
     for (index, character) in value.chars().enumerate() {
@@ -137,12 +159,13 @@ fn escape(value: &str) -> String {
     text
 }
 
+/// Returns the contents of a file with some options changed, and missing ones added at the end.
 fn updated(text: &str, changes: &BTreeMap<String, String>) -> String {
     let mut remaining = changes.clone();
     let mut lines: Vec<String> = vec![];
     for line in text.lines() {
         match split_line(line).filter(|(key, _)| changes.contains_key(key)) {
-            // A second line for the same option would win over the changed one
+            // Later lines for the same option are dropped, because the last one would win
             Some((key, _)) => {
                 if let Some(value) = remaining.remove(&key) {
                     lines.push(format!("{key}={}", escape(&value)));

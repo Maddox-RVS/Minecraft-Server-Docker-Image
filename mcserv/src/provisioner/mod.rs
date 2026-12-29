@@ -1,3 +1,5 @@
+//! Version lists and downloads for each kind of server software.
+
 pub mod cfgmaker;
 pub mod fabric;
 pub mod http;
@@ -14,19 +16,25 @@ use jarfinder::{JarDownload, JarVersion};
 pub use jarfinder::get_jar_download_from_jar_info_url;
 pub use jarfinder::get_jar_versions;
 
-/// A version one of the jar types can run.
+/// A version that a jar type offers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Version {
+    /// The name of the version, such as `1.21.11`.
     pub id: String,
-    /// When Minecraft itself came out, which sorts versions and decides how old ones are handled.
+    /// The release date of the Minecraft version, in the format of [`JarVersion::released`].
     pub released: String,
-    /// Snapshots, release candidates and beta builds, hidden unless asked for.
+    /// Whether this is a snapshot, a release candidate or a beta build.
     pub preview: bool,
-    /// What kind of preview it is.
+    /// The kind of preview, or an empty string.
     pub note: String,
 }
 
-/// Lists what a jar type offers, newest first.
+/// Lists the versions that a jar type offers, newest first.
+///
+/// # Errors
+///
+/// Returns an error if the service of the jar type cannot be reached or its reply is not
+/// understood.
 pub fn versions(jar_type: JarType, mojang: &[JarVersion]) -> Result<Vec<Version>> {
     match jar_type {
         JarType::Vanilla => Ok(mojang
@@ -43,6 +51,7 @@ pub fn versions(jar_type: JarType, mojang: &[JarVersion]) -> Result<Vec<Version>
     }
 }
 
+/// Returns what kind of preview a version is, or an empty string for a release.
 fn preview_note(version: &JarVersion) -> String {
     let id = &version.version_id;
     match version.version_type.as_str() {
@@ -54,7 +63,12 @@ fn preview_note(version: &JarVersion) -> String {
     .into()
 }
 
-/// Finds the download for a version, and when it was released.
+/// Finds the download for a version and its release date.
+///
+/// # Errors
+///
+/// Returns an error if a version list cannot be downloaded, or the version does not exist for the
+/// jar type.
 pub fn find_download(jar_type: JarType, version: &str) -> Result<(JarDownload, String)> {
     let mojang = get_jar_versions().context("could not get the version list from Mojang")?;
     let found = mojang.iter().find(|candidate| candidate.version_id == version);

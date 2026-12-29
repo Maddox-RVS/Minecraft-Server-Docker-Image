@@ -1,3 +1,5 @@
+//! The state of the TUI, its input and its connection to the service.
+
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -15,75 +17,121 @@ use crate::protocol::{Command, Phase, Request, Response, Snapshot, Tone};
 use crate::provisioner::Version;
 use crate::provisioner::cfgmaker::JarType;
 
+/// The time between two requests for the current state.
 const REFRESH: Duration = Duration::from_millis(400);
+/// How long a notification stays on screen.
 const TOAST_TIME: Duration = Duration::from_secs(6);
+/// The maximum number of console lines that are kept.
 const KEPT_LINES: usize = 3000;
 
+/// A report from one of the threads that talk to the service.
 pub enum Message {
+    /// The current state of the service.
     Snapshot(Box<Snapshot>),
-    Log { lines: Vec<String>, next: u64 },
+    /// New console lines.
+    Log {
+        /// The lines, oldest first.
+        lines: Vec<String>,
+        /// The number that the request started at, which is 0 for the first request of a
+        /// connection.
+        next: u64,
+    },
+    /// The service could not be reached, and why.
     Lost(String),
+    /// The versions of a jar type, or why they are not available.
     Versions(JarType, Result<Vec<Version>, String>),
-    /// A command finished, along with what it was.
+    /// A command that was answered, with its outcome.
     Done(Command, Result<(), String>),
 }
 
-/// What the connection needs to know about the screen.
+/// What the connection thread asks the service for.
 #[derive(Default)]
 struct Interest {
+    /// Whether the Diagnostics tab is open.
     diagnostics: bool,
+    /// The number of the next console line to ask for.
     log_next: u64,
 }
 
+/// The state of the Console tab.
 #[derive(Default)]
 pub struct Console {
+    /// The server's output, oldest line first.
     pub lines: Vec<String>,
+    /// The command that is being typed.
     pub input: String,
-    /// How many lines the view is scrolled up from the end.
+    /// The number of lines that the view is scrolled up from the end.
     pub scroll: usize,
+    /// The commands that were sent, oldest first.
     history: Vec<String>,
+    /// The position in the history of the command that was brought back, if there is one.
     recalled: Option<usize>,
 }
 
-/// Something on screen that reacts to a click.
+/// A part of the screen that reacts to a click.
 #[derive(Clone, Debug)]
 pub enum Target {
+    /// A tab in the sidebar.
     Tab(Tab),
+    /// An item of the open tab, by its position in [`tabs::items`].
     Item(usize),
-    /// A switch or button inside a row, which works without selecting the row first.
+    /// A switch or button inside a row, which is used without focusing the row.
     Act(Act),
+    /// A part of the topmost popup, by a number that the popup chose.
     Popup(usize),
 }
 
+/// The state of the TUI.
 pub struct App {
+    /// Whether to end the program.
     pub quit: bool,
+    /// The open tab.
     pub tab: Tab,
+    /// The focused item of each tab.
     pub focus: [usize; Tab::ALL.len()],
-    /// The first visible row of each tab's list.
+    /// The first visible line of each tab's list.
     pub scroll: [usize; Tab::ALL.len()],
+    /// The last known state of the service.
     pub snapshot: Snapshot,
+    /// Whether a snapshot has arrived.
     pub loaded: bool,
+    /// Why the service cannot be reached, while that lasts.
     pub lost: Option<String>,
+    /// The open popups, with the topmost one last.
     pub popups: Vec<Popup>,
+    /// The versions that were requested last, once they arrive.
     pub versions: Option<(JarType, Result<Vec<Version>, String>)>,
+    /// The state of the Console tab.
     pub console: Console,
+    /// Whether the advanced settings are shown.
     pub advanced_open: bool,
+    /// The notification on screen, with the time it appeared.
     pub toast: Option<(Tone, String, Instant)>,
+    /// The number of commands that have no answer yet.
     pub working: usize,
+    /// The clickable areas of the last drawn frame. Later ones lie on top of earlier ones.
     pub targets: Vec<(Rect, Target)>,
+    /// The number of frames so far, which drives animations.
     pub tick: usize,
+    /// The number of the next activity entry that can cause a notification.
     seen_activity: Option<u64>,
-    /// Whose versions were asked for last, as an answer about another jar type can still be on its way.
+    /// The jar type whose versions were requested last. Answers about other jar types are ignored.
     versions_wanted: Option<JarType>,
+    /// Passes commands to the thread that sends them.
     commands: Sender<Command>,
+    /// Tells the connection thread what to ask for.
     interest: Arc<Mutex<Interest>>,
+    /// Cloned for every thread that reports back.
     sender: Sender<Message>,
+    /// Receives the reports of all threads.
     messages: Receiver<Message>,
+    /// The last command that was sent.
     #[cfg(test)]
     pub last_sent: Option<Command>,
 }
 
 impl App {
+    /// Creates the state for a new login and starts the thread that sends commands.
     pub fn new() -> Self {
         let (sender, messages) = channel();
         let (commands, queue) = channel();
@@ -115,7 +163,7 @@ impl App {
         }
     }
 
-    /// Keeps the screen up to date from now on.
+    /// Starts the thread that requests the state and the console output at regular intervals.
     pub fn connect(&self) {
         let (sender, interest) = (self.sender.clone(), self.interest.clone());
         thread::spawn(move || {
@@ -149,7 +197,7 @@ impl App {
         });
     }
 
-    /// Asks the service for something, without making the screen wait for it.
+    /// Sends a command to the service in the background.
     pub fn send(&mut self, command: Command) {
         self.working += 1;
         #[cfg(test)]
@@ -157,6 +205,9 @@ impl App {
         self.commands.send(command).ok();
     }
 
+    /// Requests the versions of a jar type in the background.
+    ///
+    /// A list of the same jar type stays visible until the new one arrives.
     pub fn fetch_versions(&mut self, jar_type: JarType) {
         if !matches!(&self.versions, Some((current, Ok(_))) if *current == jar_type) {
             self.versions = None;
@@ -174,6 +225,7 @@ impl App {
         });
     }
 
+    /// Handles everything the threads reported since the last frame.
     pub fn receive_messages(&mut self) {
         self.tick += 1;
         self.interest.lock().unwrap_or_else(PoisonError::into_inner).diagnostics = self.tab == Tab::Diagnostics;
@@ -185,20 +237,21 @@ impl App {
         }
     }
 
+    /// Handles one report.
     pub fn on_message(&mut self, message: Message) {
         match message {
             Message::Snapshot(snapshot) => {
                 let focused = self.focused();
                 let shown = std::mem::replace(&mut self.snapshot, *snapshot);
                 if self.working > 0 && shown.config.is_some() {
-                    // Already shows what's still being sent, which this may not have yet
+                    // The shown settings include changes that the service has not answered yet
                     self.snapshot.config = shown.config;
                     self.snapshot.properties = shown.properties;
                 }
                 self.loaded = true;
                 self.lost = None;
                 self.notice_news();
-                // What's focused can move when something above it appears or goes away
+                // The focused item changes its position when items above it appear or disappear
                 if let Some(index) = focused.and_then(|act| tabs::items(self).iter().position(|item| *item == act)) {
                     self.focus[self.tab as usize] = index;
                 }
@@ -213,7 +266,7 @@ impl App {
                 self.console.lines.extend(lines);
                 let extra = self.console.lines.len().saturating_sub(KEPT_LINES);
                 self.console.lines.drain(..extra);
-                // Someone reading older lines shouldn't have them move away
+                // Keeps the same lines in view while the console is scrolled up
                 if self.console.scroll > 0 {
                     self.console.scroll = (self.console.scroll + new).min(self.console.lines.len());
                 }
@@ -236,13 +289,13 @@ impl App {
         }
     }
 
-    /// Shows how jobs ended, whichever tab is open.
+    /// Shows the newest success or failure among the new activity as a notification.
     fn notice_news(&mut self) {
         let Some(newest) = self.snapshot.activity.last().map(|entry| entry.number) else {
             self.seen_activity.get_or_insert(0);
             return;
         };
-        // Nothing from before this login, and start over if the service did
+        // Skips entries from before this login. Lower numbers mean that the service restarted.
         let seen = self.seen_activity.filter(|seen| *seen <= newest + 1).unwrap_or(newest + 1);
         let news = self.snapshot.activity.iter().rev().find(|entry| {
             entry.number >= seen && matches!(entry.tone, Tone::Good | Tone::Bad)
@@ -253,10 +306,12 @@ impl App {
         self.seen_activity = Some(newest + 1);
     }
 
+    /// Shows a notification.
     pub fn show(&mut self, tone: Tone, text: String) {
         self.toast = Some((tone, text, Instant::now()));
     }
 
+    /// Returns whether something on screen moves without any input.
     pub fn is_animating(&self) -> bool {
         matches!(self.snapshot.phase, Phase::Starting | Phase::Stopping)
             || self.snapshot.main_job.is_some()
@@ -266,18 +321,21 @@ impl App {
             || !self.popups.is_empty()
     }
 
+    /// Moves the focus back to the last item if it is beyond that.
     fn clamp_focus(&mut self) {
         let last = tabs::items(self).len().saturating_sub(1);
         let focus = &mut self.focus[self.tab as usize];
         *focus = (*focus).min(last);
     }
 
+    /// Returns the focused item of the open tab.
     pub fn focused(&self) -> Option<Act> {
         tabs::items(self).get(self.focus[self.tab as usize]).cloned()
     }
 
     // ---- Input ----
 
+    /// Handles a key press.
     pub fn on_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
@@ -312,6 +370,7 @@ impl App {
         }
     }
 
+    /// Types the first line of pasted text into the open popup or the console.
     pub fn on_paste(&mut self, text: &str) {
         let text: String = text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
         for character in text.chars() {
@@ -326,6 +385,7 @@ impl App {
         }
     }
 
+    /// Handles a key press in the Console tab.
     fn on_console_key(&mut self, key: KeyCode) {
         let console = &mut self.console;
         let recall = |console: &mut Console, index: Option<usize>| {
@@ -366,6 +426,7 @@ impl App {
         }
     }
 
+    /// Handles a click or a turn of the mouse wheel.
     pub fn on_mouse(&mut self, mouse: MouseEvent) {
         let scroll = match mouse.kind {
             MouseEventKind::ScrollUp => -1,
@@ -391,6 +452,7 @@ impl App {
         }
     }
 
+    /// Handles a click on a part of the screen.
     fn on_click(&mut self, target: Target) {
         match target {
             Target::Tab(tab) => self.open_tab(tab),
@@ -403,11 +465,13 @@ impl App {
         }
     }
 
+    /// Opens a tab.
     fn open_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.clamp_focus();
     }
 
+    /// Moves the focus by a number of items.
     fn move_focus(&mut self, step: isize) {
         let count = tabs::items(self).len();
         if count == 0 {
@@ -422,7 +486,7 @@ impl App {
         };
     }
 
-    /// Uses the focused item. The step tells which way to change it, zero means it was pressed.
+    /// Uses the focused item. See [`tabs::act`] for `step`.
     fn act(&mut self, step: isize) {
         if let Some(act) = self.focused() {
             tabs::act(self, act, step);
@@ -430,7 +494,7 @@ impl App {
     }
 }
 
-/// Sends commands one after the other, so quick changes arrive in the order they were made.
+/// Starts the thread that sends commands one after another, in the order they were made.
 fn spawn_command_worker(queue: Receiver<Command>, sender: Sender<Message>) {
     thread::spawn(move || {
         let mut client = Client::default();
@@ -441,7 +505,7 @@ fn spawn_command_worker(queue: Receiver<Command>, sender: Sender<Message>) {
                 Ok(_) => Err("unexpected reply".into()),
                 Err(error) => Err(format!("{error:#}")),
             };
-            // Show the outcome at once instead of at the next refresh
+            // A fresh snapshot shows the outcome without waiting for the next refresh
             if let Ok(Response::Snapshot(snapshot)) = client.request(&Request::Snapshot { diagnostics: false }) {
                 sender.send(Message::Snapshot(snapshot)).ok();
             }
@@ -452,17 +516,18 @@ fn spawn_command_worker(queue: Receiver<Command>, sender: Sender<Message>) {
     });
 }
 
-/// Lets the topmost popup react, then keeps, closes or replaces it.
+/// Lets the topmost popup react, and closes it if its answer is [`Step::Close`].
 fn popup_step(app: &mut App, react: impl FnOnce(&mut Popup, &mut App) -> Step) {
     let Some(mut popup) = app.popups.pop() else { return };
     let depth = app.popups.len();
     match react(&mut popup, app) {
-        // Anything it opened belongs on top of it
+        // A popup that was opened by this one stays on top of it
         Step::Stay => app.popups.insert(depth, popup),
         Step::Close => {}
     }
 }
 
+/// Returns the text with its first letter in uppercase.
 pub fn capitalized(text: &str) -> String {
     let mut characters = text.chars();
     characters.next().map(|first| first.to_uppercase().chain(characters).collect()).unwrap_or_default()

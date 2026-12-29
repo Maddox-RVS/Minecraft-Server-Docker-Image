@@ -1,4 +1,6 @@
-//! Fabric's version service, see https://github.com/FabricMC/fabric-meta
+//! Versions and downloads from Fabric's version service.
+//!
+//! See <https://github.com/FabricMC/fabric-meta>.
 
 use std::collections::HashMap;
 
@@ -8,13 +10,25 @@ use serde_json::Value;
 use super::jarfinder::{Checksum, JarDownload, JarVersion};
 use super::{Version, http, preview_note};
 
+/// The address that every request to Fabric's version service starts with.
 const META: &str = "https://meta.fabricmc.net/v2/versions";
 
+/// Lists the versions that Fabric supports, newest first.
+///
+/// # Errors
+///
+/// Returns an error if the service cannot be reached or its reply is not understood.
 pub fn versions(mojang: &[JarVersion]) -> Result<Vec<Version>> {
     parse_versions(&http::get_json(&format!("{META}/game"))?, mojang)
 }
 
-/// Fabric also lists a few April Fools' versions that Mojang has no server for, those are left out.
+/// Combines Fabric's version list with Mojang's.
+///
+/// Versions that are missing from Mojang's list are left out.
+///
+/// # Errors
+///
+/// Returns an error if the reply is not a list, or no version in it is known to Mojang.
 fn parse_versions(reply: &Value, mojang: &[JarVersion]) -> Result<Vec<Version>> {
     let stable: HashMap<&str, bool> = reply
         .as_array()
@@ -41,7 +55,13 @@ fn parse_versions(reply: &Value, mojang: &[JarVersion]) -> Result<Vec<Version>> 
     Ok(versions)
 }
 
-/// Fabric's server jar is a small launcher that fetches Minecraft itself the first time it runs.
+/// Returns the download for the newest stable loader and installer of a version.
+///
+/// The jar is a launcher that downloads Minecraft itself the first time it runs.
+///
+/// # Errors
+///
+/// Returns an error if Fabric cannot be reached, or lists no loader or installer.
 pub fn download(version: &str, java_version: u32) -> Result<JarDownload> {
     let newest = |kind: &str| -> Result<String> {
         let list = http::get_json(&format!("{META}/{kind}")).context("could not reach Fabric")?;
@@ -57,6 +77,7 @@ pub fn download(version: &str, java_version: u32) -> Result<JarDownload> {
     })
 }
 
+/// Returns the version of the first stable entry, or of the first entry if none is stable.
 fn newest_stable(list: &Value) -> Option<String> {
     let list = list.as_array()?;
     let entry = list.iter().find(|entry| entry["stable"] == true).or(list.first())?;

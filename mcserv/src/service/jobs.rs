@@ -1,5 +1,7 @@
-//! Work that takes a while. There's one slot for work the server has to wait for, and one for work
-//! that can go on beside it, so two logins can never do conflicting things at once.
+//! Work that takes a while, such as starting the server or making a backup.
+//!
+//! There are two slots for jobs: one for work that the server has to wait for, and one for work
+//! that can go on beside it. A job that needs an occupied slot is refused.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -22,33 +24,41 @@ use crate::server::log::{self, LogFollower};
 use crate::server::{java, log4shell, properties, server_dir, session, state_dir, transfer_dir, write_file};
 use crate::worlds::{self, LastUsed, archive, backups, import};
 
+/// How long the server can take to stop.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the server can take to save its world for a backup.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long a backup waits for the server to stop writing.
+/// How long a backup waits for the server to stop writing to the world.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The slots that a job takes up.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Needs {
-    /// Starting, stopping, and anything else that involves the running server.
+    /// Takes up the slot for work that involves the running server.
     Main,
-    /// Can go on while the server starts, stops or runs.
+    /// Takes up the slot for work that can go on while the server starts, stops or runs.
     Side,
+    /// Takes up both slots.
     Both,
 }
 
-/// A job that's going on. Its slots are free again once this is dropped.
+/// A job in progress, which frees its slots when it is dropped.
 pub struct Running<'a> {
+    /// The service that the job runs on.
     service: &'a Service,
+    /// The slots that the job still holds.
     needs: Cell<Needs>,
 }
 
 impl Running<'_> {
+    /// Changes the job's entry in the slot it holds.
     fn update(&self, change: impl Fn(&mut Job)) {
         let mut state = self.service.state();
         let slot = if self.needs.get() == Needs::Side { &mut state.side_job } else { &mut state.main_job };
         slot.iter_mut().for_each(change);
     }
 
+    /// Shows the start of a step with unknown progress.
     fn step(&self, detail: impl Into<String>) {
         let detail = detail.into();
         self.update(|job| {
@@ -57,6 +67,7 @@ impl Running<'_> {
         });
     }
 
+    /// Shows the progress in bytes. A `total` of 0 means that it is not known.
     fn progress(&self, done: u64, total: u64) {
         let detail = match total {
             0 => archive::size_text(done),
@@ -69,7 +80,7 @@ impl Running<'_> {
         });
     }
 
-    /// Lets the server be started and stopped again while the rest of the job goes on.
+    /// Frees the main slot of a job that holds both slots.
     fn free_server(&self) {
         if self.needs.get() == Needs::Both {
             self.service.state().main_job = None;
@@ -91,7 +102,11 @@ impl Drop for Running<'_> {
 }
 
 impl Service {
-    /// Takes the slots a job needs, or explains what's in the way.
+    /// Takes the slots that a job needs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another job holds one of the slots.
     pub fn claim(&self, title: &str, needs: Needs) -> Result<Running<'_>> {
         let mut state = self.state();
         let main = state.main_job.as_ref().filter(|_| needs != Needs::Side);
@@ -110,14 +125,19 @@ impl Service {
         Ok(Running { service: self, needs: Cell::new(needs) })
     }
 
-    /// Runs a job on its own thread. What it returns, or why it failed, is shown to everyone.
+    /// Runs a job on its own thread, and shows its message or error as activity when it ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another job holds one of the slots. Errors of the work itself are shown
+    /// as activity.
     fn spawn(
         self: &Arc<Self>,
         title: &str,
         needs: Needs,
         work: impl FnOnce(&Service, &Running) -> Result<String> + Send + 'static,
     ) -> Result<()> {
-        // Claimed right away, so whoever asked hears about it if something is in the way
+        // Claiming the slots here returns a conflict to the caller. The thread frees them.
         std::mem::forget(self.claim(title, needs)?);
         let service = self.clone();
         thread::spawn(move || {
@@ -137,7 +157,14 @@ impl Service {
 
     // ---- Starting and stopping ----
 
-    /// `automatic` starts follow a crash or reboot, and count toward giving up.
+    /// Starts the server in the background.
+    ///
+    /// `automatic` marks a start after a crash or a restart of the container. Such a start keeps
+    /// the crash history and the last launched version, and counts as a crash if it fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server is already running or another job holds the main slot.
     pub fn begin_start(self: &Arc<Self>, accept_risk: bool, automatic: bool) -> Result<()> {
         ensure!(!session::is_running(), "the server is already running");
         self.spawn("Starting the server", Needs::Main, move |service, job| {
@@ -154,6 +181,11 @@ impl Service {
         })
     }
 
+    /// Stops the server in the background, or cancels a start or restart that is in progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another job holds the main slot.
     pub fn begin_stop(self: &Arc<Self>) -> Result<()> {
         {
             let mut state = self.state();
@@ -170,13 +202,21 @@ impl Service {
         })
     }
 
+    /// Restarts the server in the background, or starts it if it is not running.
+    ///
+    /// If another jar is selected, its download is looked up before the server stops.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is a risk that is not accepted, or another job holds the main
+    /// slot.
     pub fn begin_restart(self: &Arc<Self>, accept_risk: bool) -> Result<()> {
         if let Some(risk) = self.state().snapshot.risk.clone().filter(|_| !accept_risk) {
             bail!("{risk} Restart from the Server tab to confirm.");
         }
         self.spawn("Restarting the server", Needs::Main, move |service, job| {
             service.forget_crashes();
-            // Better to find out now than when the server is off already
+            // A version that cannot be installed is reported while the server still runs
             let wanted = service.config_or_default()?.server;
             if !jarinstaller::installed_jar(&server_dir()?).is_some_and(|jar| is_for(&jar, &wanted)) {
                 job.step("Looking for the download");
@@ -195,13 +235,18 @@ impl Service {
         })
     }
 
+    /// Stops the server and waits until it is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server does not stop within [`STOP_TIMEOUT`].
     fn stop_server(&self) -> Result<()> {
         session::stop(STOP_TIMEOUT)?;
         self.server_ended();
         Ok(())
     }
 
-    /// Notes that the server is gone, and that this was expected.
+    /// Resets what is known about the run after an expected end of the server.
     pub fn server_ended(&self) {
         let mut state = self.state();
         state.was_running = false;
@@ -212,6 +257,11 @@ impl Service {
         state.snapshot.players = None;
     }
 
+    /// Ends the server's process without letting it save, and marks the server as not wanted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server is not running or the signal cannot be sent.
     pub fn kill(&self) -> Result<()> {
         self.set_wanted(false)?;
         let pid = session::pid().context("the server isn't running")?;
@@ -225,6 +275,7 @@ impl Service {
         Ok(())
     }
 
+    /// Clears the crash history and cancels a planned restart.
     fn forget_crashes(&self) {
         let mut state = self.state();
         state.crashes.clear();
@@ -232,11 +283,20 @@ impl Service {
         state.restart_at = None;
     }
 
+    /// Installs the selected jar if needed, prepares the active world, launches the server and
+    /// waits until it is ready.
+    ///
+    /// Returns the message to show afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a step fails, the start is cancelled, a risk is not accepted, or the
+    /// server stops before it is ready.
     fn start(&self, job: &Running, accept_risk: bool, automatic: bool) -> Result<String> {
         let dir = server_dir()?;
         let mut server = self.config_or_default()?.server;
         if automatic && let Some(launched) = launched() {
-            server = launched; // a version picked in the meantime waits for a restart by hand
+            server = launched; // a newly selected version waits for a start by hand
         }
         let jar = self.jar(job, &dir, &server)?;
         let (java_version, java) = java::find_java(jar.java_version)?;
@@ -247,7 +307,7 @@ impl Service {
         self.protect_world(job, &world, &jar, accept_risk)?;
         worlds::link_for_old_versions(&dir, &world, &jar.released)?;
         let prepared = worlds::prepare(&world, jar.jar_type, &jar.released)?;
-        // Everything that was changed while the server was running, or since the start began
+        // Includes the changes made while the server was running or this start was preparing
         Self::change_pending(|changes| {
             for (key, value) in prepared {
                 changes.insert(key.into(), value);
@@ -257,7 +317,7 @@ impl Service {
                     changes.insert(key.into(), properties::native_value(key, value, &jar.released));
                 }
             }
-            // The container always listens here, .env decides which port that is from the outside
+            // Docker maps this fixed port to the one set in .env
             changes.insert("server-port".into(), "25565".into());
             changes.insert("server-ip".into(), String::new());
             changes.insert("level-name".into(), world.clone());
@@ -265,7 +325,7 @@ impl Service {
             changes.clear();
             Ok(())
         })?;
-        // With this in place Minecraft doesn't need a separate first run
+        // Without this file Minecraft exits on its first start
         write_file(&dir.join("eula.txt"), "# Accepted through mcserv: https://aka.ms/MinecraftEULA\neula=true\n")?;
 
         let existed = worlds::exists(&world)?;
@@ -309,11 +369,21 @@ impl Service {
         Ok(format!("Server is ready, {} can join", if whitelist { "only whitelisted players" } else { "anyone" }))
     }
 
+    /// Checks whether the current start can go on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the start was cancelled or the container is stopping.
     fn ensure_not_cancelled(&self) -> Result<()> {
         ensure!(!self.is_stopping() && !self.state().cancel_start, "the start was cancelled");
         Ok(())
     }
 
+    /// Returns the config, and creates the default one if there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the settings file is invalid, or the default config cannot be created.
     fn config_or_default(&self) -> Result<Config> {
         if let Some(error) = &self.state().config_error {
             bail!("{error}");
@@ -325,6 +395,11 @@ impl Service {
         self.create_config(&versions)
     }
 
+    /// Returns the config, and creates the default one from `versions` if there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `versions` contains no release, or the config cannot be saved.
     pub fn create_config(&self, versions: &[crate::provisioner::Version]) -> Result<Config> {
         let mut state = self.state();
         if let Some(config) = &state.config {
@@ -335,12 +410,20 @@ impl Service {
         Ok(config)
     }
 
-    /// Returns the installed jar if it's the right one, and downloads it otherwise.
+    /// Returns the selected jar, and downloads it if it is not installed.
+    ///
+    /// An installed Paper jar is replaced when a newer build of its version exists. If that
+    /// download fails, the installed jar is used.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the jar cannot be downloaded or no installed Java version can run it, or
+    /// the start is cancelled.
     fn jar(&self, job: &Running, dir: &Path, wanted: &ServerConfig) -> Result<InstalledJar> {
         let installed = jarinstaller::installed_jar(dir)
             .filter(|jar| is_for(jar, wanted));
         if let Some(jar) = &installed {
-            // Paper keeps fixing versions after they're out. Not being able to check is no problem.
+            // Paper publishes new builds of released versions. A failed check keeps the current one.
             let newer = jar.jar_type == JarType::Paper
                 && paper::download(&jar.version).is_ok_and(|newest| newest.build != jar.build);
             if !newer {
@@ -354,7 +437,7 @@ impl Service {
         self.say(Tone::Info, format!("Downloading {name} {}", wanted.version));
         let download = || -> Result<InstalledJar> {
             let (download, released) = find_download(wanted.jar_type, &wanted.version)?;
-            java::find_java(download.java_version)?; // don't download a jar that can't run here
+            java::find_java(download.java_version)?; // fails before the download if no Java version fits
             archive::ensure_space(dir, download.size)?;
             let jar = InstalledJar {
                 version: wanted.version.clone(),
@@ -379,6 +462,12 @@ impl Service {
     }
 
     /// Backs up a world before different software opens it for the first time.
+    ///
+    /// Nothing happens if the world is unchanged since its last copy of this kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is a risk that is not accepted, or the backup fails.
     fn protect_world(&self, job: &Running, world: &str, jar: &InstalledJar, accept_risk: bool) -> Result<()> {
         if !worlds::exists(world)? {
             return Ok(());
@@ -390,8 +479,8 @@ impl Service {
             bail!(Unconfirmed(format!("{risk} Start the server yourself to confirm.")));
         }
         const REASON: &str = "before version change";
-        // Trying again after a failed start would only push out other copies. The copy made when
-        // loading a backup doesn't count, as that's of the world it replaced.
+        // Another copy after a failed start would push out older ones. Copies from loading a
+        // backup do not count, because they hold the world that the backup replaced.
         let changed = worlds::folders(world)?.iter().filter_map(|folder| archive::last_change(folder)).max();
         if backups::last_copy(world, REASON).is_some_and(|copied| changed.is_some_and(|changed| changed < copied)) {
             return Ok(());
@@ -401,12 +490,14 @@ impl Service {
         Ok(())
     }
 
-    /// Compares what a world was last used with to what's about to open it.
+    /// Compares the software that last used a world with the software that is about to open it.
+    ///
+    /// Returns `None` if they are the same, or if nothing is known about the world.
     pub fn world_change(&self, world: &str, version: &str, released: &str, jar_type: JarType) -> Option<WorldChange> {
         let last = worlds::last_used(world);
         let written = crate::server::level::read(&crate::server::worlds_dir().ok()?.join(world)).ok()?.version;
         let old_version = written.clone().or(last.as_ref().map(|last| last.version.clone()))?;
-        // Nothing is noted down for imports and loaded backups, but Paper's folders give it away
+        // Imports and loaded backups have no record, but the folders that Paper creates identify it
         let guess = || worlds::looks_like_paper(world).then_some(JarType::Paper);
         let old_type = last.as_ref().map(|last| last.jar_type).or_else(guess).filter(|old| *old != jar_type);
         let old_released = match &last {
@@ -427,10 +518,15 @@ impl Service {
         Some(WorldChange { risk, what: format!("{jar_type} {version}") })
     }
 
+    /// Follows the server's log from the line numbered `since` until the server is ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server stops first or the start is cancelled.
     fn wait_until_ready(&self, job: &Running, mut since: u64) -> Result<()> {
         let mut last_look = false;
         loop {
-            // Checked before reading, so the last lines of a crashed server aren't missed
+            // Checking this before reading the log includes the last lines of a crashed server
             let running = session::is_running();
             let (lines, next) = {
                 let log = self.log();
@@ -472,6 +568,11 @@ impl Service {
 
     // ---- Backups and downloads ----
 
+    /// Backs up the active world in the background, and announces that in the game's chat.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the world does not exist yet or another job is in progress.
     pub fn begin_backup(self: &Arc<Self>) -> Result<()> {
         let world = self.active_world()?;
         ensure!(self.can_pack(&world)?, "the world doesn't exist yet, start the server first");
@@ -490,13 +591,30 @@ impl Service {
         })
     }
 
-    /// Some versions only write level.dat the first time they save, which a backup makes them do.
+    /// Returns whether a world can be packed.
+    ///
+    /// Some versions write `level.dat` when they save for the first time. A world without one can
+    /// be packed while the server uses it, because a backup saves it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a folder or the options file cannot be read.
     fn can_pack(&self, world: &str) -> Result<bool> {
         Ok(worlds::exists(world)? || self.state().ready && session::is_running() && self.active_world()? == world)
     }
 
-    /// Packs a world as it is right now, and returns the size of the result. If the server is using
-    /// it, it's copied first, which keeps the time that saving is paused short.
+    /// Packs a world in its current state, and returns the size of the zip file in bytes.
+    ///
+    /// If the server uses the world, a copy is packed, and saving is only paused while that copy is
+    /// made.
+    ///
+    /// The zip file goes to `target`, or to a new backup if that is `None`. `reason` marks a backup
+    /// as a safety copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is too little disk space, the server does not save in time, or a
+    /// file cannot be read or written.
     fn pack_backup(&self, job: &Running, world: &str, target: Option<PathBuf>, reason: Option<&str>) -> Result<u64> {
         let folders = worlds::folders(world)?;
         let size = folders.iter().map(|folder| archive::folder_size(folder)).sum();
@@ -541,7 +659,7 @@ impl Service {
         }
         if let Err(error) = result {
             if is_backup {
-                mark_played(world); // so the timer tries again
+                mark_played(world); // keeps the next automatic backup from being skipped
             }
             return Err(error);
         }
@@ -552,7 +670,12 @@ impl Service {
         Ok(fs::metadata(&target).map_or(0, |metadata| metadata.len()))
     }
 
-    /// Copies a world while the server is using it, with saving paused so nothing changes halfway.
+    /// Copies a world while the server uses it, with saving paused.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server is not ready, stops, or does not save within
+    /// [`SAVE_TIMEOUT`], or a file cannot be copied.
     fn copy_live(&self, job: &Running, folders: &[PathBuf], target: &Path, total: u64) -> Result<()> {
         struct ResumeSaving;
         impl Drop for ResumeSaving {
@@ -567,7 +690,7 @@ impl Service {
         let _resume = ResumeSaving;
         session::send("save-off")?;
         let since = self.log().next();
-        // Paper hangs on "flush" from 1.8 to 1.9, until it kills itself
+        // Paper 1.8 to 1.9 hangs on "flush" until its watchdog ends it
         let flush = !self.state().snapshot.launched.as_ref().is_some_and(|server| server.jar_type == JarType::Paper)
             || self.installed_released().as_str() >= "2016-06-08";
         session::send(if flush { "save-all flush" } else { "save-all" })?;
@@ -578,8 +701,8 @@ impl Service {
             ensure!(!self.is_stopping(), "the container is stopping");
             thread::sleep(Duration::from_millis(100));
         }
-        // Chunks that players just left are written even now, so give those a moment to finish. That
-        // may never happen while someone's exploring, but the copy makes up for it.
+        // Chunks that players left are still written after the save. Players who keep exploring
+        // can prolong that, so the wait is limited and `copy_folder` repeats changed files.
         let settled = || folders.iter().filter_map(|folder| archive::last_change(folder)).all(|change| {
             change.elapsed().is_ok_and(|passed| passed > Duration::from_secs(2))
         });
@@ -599,6 +722,14 @@ impl Service {
         Ok(())
     }
 
+    /// Replaces the active world with one of its backups, in the background.
+    ///
+    /// The current world is kept as a safety copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server is running, the backup does not exist, or another job is in
+    /// progress.
     pub fn begin_load_backup(self: &Arc<Self>, file: String) -> Result<()> {
         ensure!(!session::is_running(), "stop the server first");
         let world = self.active_world()?;
@@ -609,7 +740,7 @@ impl Service {
             let result = (|| {
                 if worlds::exists(&world)? {
                     job.step("Keeping a copy of the current world");
-                    // Its own copy can push out older ones, but the loaded backup is already unpacked
+                    // This can delete the oldest copy, even the one being loaded, which is unpacked already
                     service.pack_backup(job, &world, None, Some("before loading a backup"))?;
                 }
                 worlds::install(&checked.layout, &world)
@@ -621,6 +752,11 @@ impl Service {
         })
     }
 
+    /// Packs a world into the download folder, in the background.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the world does not exist yet or another job is in progress.
     pub fn begin_download_world(self: &Arc<Self>, world: String) -> Result<()> {
         ensure!(self.can_pack(&world)?, "the world hasn't been created yet");
         self.spawn("Preparing the download", Needs::Both, move |service, job| {
@@ -633,6 +769,11 @@ impl Service {
         })
     }
 
+    /// Copies a backup of the active world to the download folder, in the background.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backup does not exist or another job holds the side slot.
     pub fn begin_download_backup(self: &Arc<Self>, file: String) -> Result<()> {
         let world = self.active_world()?;
         let source = backups::path(&world, &file)?;
@@ -652,11 +793,19 @@ impl Service {
 
     // ---- Uploads ----
 
+    /// Checks an upload in the background, and stores the outcome as the current [`Review`].
+    ///
+    /// The outcome of the previous check is discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the upload does not exist, the config is not available, or another job
+    /// holds the side slot.
     pub fn begin_check(self: &Arc<Self>, kind: UploadKind, name: String) -> Result<()> {
         let path = self.upload_path(&name)?;
         let jar_type = self.jar_type()?;
         {
-            // Forget the last one right away, so nobody mistakes its outcome for this one's
+            // Dropping the previous outcome first keeps it from being shown for this upload
             let _job = self.claim("Checking the upload", Needs::Side)?;
             self.drop_checked();
         }
@@ -682,6 +831,7 @@ impl Service {
         })
     }
 
+    /// Collects remarks about a checked world and suggests a free name for it.
     fn review_world(&self, checked: import::Checked, upload: PathBuf) -> (String, Vec<String>, Checked) {
         let mut notes = vec![];
         if let Some(version) = &checked.level.version {
@@ -697,7 +847,7 @@ impl Service {
         if !checked.has_chunks {
             notes.push("It has no terrain in it, only settings. The terrain will be generated again.".into());
         }
-        // Anything goes in an upload's name, so suggest the closest one that's allowed
+        // An upload can have any name, so characters that are not allowed are removed
         let mut name: String = checked.name.chars().filter(|c| c.is_ascii_alphanumeric() || " _-".contains(*c)).take(28).collect();
         name = name.trim_matches([' ', '-']).to_string();
         if worlds::check_name(&name).is_err() {
@@ -710,6 +860,15 @@ impl Service {
         (name, notes, Checked::World(checked, upload))
     }
 
+    /// Imports the checked upload and removes it from the upload folder.
+    ///
+    /// `name` is the name for a world, and is ignored for an add-on. The checked upload stays
+    /// available after a failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if nothing is checked, another job holds the side slot, the name is not
+    /// allowed or taken, or a file cannot be moved.
     pub fn import(&self, name: &str) -> Result<()> {
         let job = self.claim("Importing", Needs::Side)?;
         let checked = self.state().checked.take().context("there's nothing to import")?;
@@ -729,7 +888,7 @@ impl Service {
         };
         match result {
             Ok((message, upload)) => {
-                // Only now that the imported copy is safely in place
+                // The upload is the only copy until the import is in place
                 super::transfer::remove(upload).ok();
                 self.state().review = None;
                 drop(job);
@@ -737,13 +896,14 @@ impl Service {
                 Ok(())
             }
             Err(error) => {
-                // Still there to try again, for example with another name
+                // Allows another attempt, for example with another name
                 self.state().checked = Some(checked);
                 Err(error)
             }
         }
     }
 
+    /// Discards the outcome of the last check, along with its unpacked files.
     pub fn drop_checked(&self) {
         let (checked, _) = {
             let mut state = self.state();
@@ -756,6 +916,7 @@ impl Service {
 
     // ---- Shared ----
 
+    /// Returns why the server stopped during the current run.
     pub fn stop_reason(&self) -> String {
         let (run_start, kills, hung) = {
             let state = self.state();
@@ -768,6 +929,11 @@ impl Service {
         stop_reason(&log, memory_kills() > kills)
     }
 
+    /// Returns the name of the world that the server uses, or will use next if it is not running.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the options file cannot be read.
     pub fn active_world(&self) -> Result<String> {
         let pending = Self::pending_properties().remove("level-name").filter(|_| !session::is_running());
         Ok(match pending {
@@ -776,20 +942,37 @@ impl Service {
         })
     }
 
+    /// Returns the selected jar type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the config is not available.
     pub fn jar_type(&self) -> Result<JarType> {
         Ok(self.state().config.as_ref().context("the config isn't available yet")?.server.jar_type)
     }
 
-    /// Remembers that the running server doesn't use the newest settings yet.
+    /// Records that the running server does not use the newest settings yet.
     pub fn note_change(&self) {
         let mut state = self.state();
         state.changed |= state.phase() != Phase::Stopped;
     }
 
+    /// Records the current time as that of the last backup.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be written.
     pub fn note_backup_time(&self) -> Result<()> {
         write_file(&state_dir()?.join("last-backup"), &format!("{}\n", jiff::Timestamp::now().as_second()))
     }
 
+    /// Changes options in `server.properties`.
+    ///
+    /// While the server runs or another job involves it, the changes wait for the next start.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be read or written.
     pub fn set_properties(&self, changes: BTreeMap<String, String>) -> Result<()> {
         if !session::is_running() && self.state().main_job.is_none() {
             return properties::write(&server_dir()?, &changes);
@@ -803,7 +986,7 @@ impl Service {
     }
 }
 
-/// A start that nobody confirmed the risk of.
+/// The error of a start with a risk that was not accepted.
 #[derive(Debug)]
 struct Unconfirmed(String);
 
@@ -815,21 +998,27 @@ impl std::fmt::Display for Unconfirmed {
 
 impl std::error::Error for Unconfirmed {}
 
-/// What the server was last started with.
+/// Returns the software that the server was last started with.
 pub fn launched() -> Option<ServerConfig> {
     toml::from_str(&fs::read_to_string(state_dir().ok()?.join("launched.toml")).ok()?).ok()
 }
 
+/// Returns whether a jar is the wanted software in the wanted version.
 fn is_for(jar: &InstalledJar, wanted: &ServerConfig) -> bool {
     jar.version == wanted.version && jar.jar_type == wanted.jar_type
 }
 
+/// The difference between the software that last used a world and the software about to open it.
 pub struct WorldChange {
+    /// The possible damage to the world, if there is any.
     pub risk: Option<String>,
+    /// The software that is about to open the world.
     what: String,
 }
 
-/// For downloads: puts separate dimensions inside the world, the way single player expects them.
+/// Moves separate dimensions into the world's folder, where single player looks for them.
+///
+/// This changes only the names in the archive, not the files.
 fn joined(folders: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> {
     let Some((main, name)) = folders.first().cloned() else { return folders };
     let place = |(path, part): (PathBuf, String)| {
@@ -843,24 +1032,26 @@ fn joined(folders: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> {
     folders.into_iter().map(place).collect()
 }
 
-/// Marks a world as changed, so the next automatic backup isn't skipped.
+/// Marks a world as changed since its last backup.
 pub fn mark_played(world: &str) {
     if let Ok(dir) = state_dir() {
         write_file(&dir.join("played").join(world), "").ok();
     }
 }
 
+/// Marks a world as unchanged since its last backup.
 fn clear_played(world: &str) {
     if let Ok(dir) = state_dir() {
         fs::remove_file(dir.join("played").join(world)).ok();
     }
 }
 
+/// Returns whether a world changed since its last backup, or has no backups.
 pub fn was_played(world: &str) -> bool {
     state_dir().is_ok_and(|dir| dir.join("played").join(world).exists()) || backups::list(world).is_empty()
 }
 
-/// The container's memory limit, or all of the machine's memory without one.
+/// Returns the container's memory limit in bytes, or the machine's memory without a limit.
 pub fn container_memory() -> u64 {
     let machine = || {
         let info = fs::read_to_string("/proc/meminfo").ok()?;
@@ -872,27 +1063,31 @@ pub fn container_memory() -> u64 {
     limit.unwrap_or(u64::MAX).min(machine)
 }
 
-/// Java gets three quarters, but always leaves 1 GB for its own overhead and everything else.
+/// Returns the maximum heap size for a memory limit, in bytes.
+///
+/// This is three quarters of the limit and leaves at least 1 GiB free, but is never below half of
+/// the limit or 512 MiB.
 pub fn java_memory(limit: u64) -> u64 {
     const GIGABYTE: u64 = 1 << 30;
     let share = (limit / 4 * 3).min(limit.saturating_sub(GIGABYTE));
     share.max(limit / 2).max(GIGABYTE / 2)
 }
 
+/// Returns whether a log line reports a finished save.
 fn is_saved(line: &str) -> bool {
     let message = line.split_once("INFO]: ").or_else(|| line.split_once("[INFO] ")).map_or(line, |(_, message)| message);
     !message.starts_with(['<', '[', '*'])
         && ["Saved the game", "Saved the world", "Save complete"].iter().any(|text| message.contains(text))
 }
 
-/// How often the container ran out of memory and something was killed for it.
+/// Returns how many processes in the container were killed because it ran out of memory.
 fn memory_kills() -> u64 {
     let events = fs::read_to_string("/sys/fs/cgroup/memory.events").unwrap_or_default();
     let count = events.lines().find_map(|line| line.strip_prefix("oom_kill "));
     count.and_then(|count| count.trim().parse().ok()).unwrap_or(0)
 }
 
-/// Explains why a server stopped, as well as its last output can tell.
+/// Explains why a server stopped, based on its exit code and last output.
 fn stop_reason(log: &[String], out_of_memory: bool) -> String {
     let errors = server_dir().and_then(|dir| Ok(fs::read(dir.join(session::ERROR_LOG))?)).unwrap_or_default();
     let errors = String::from_utf8_lossy(&errors);
@@ -923,7 +1118,7 @@ fn stop_reason(log: &[String], out_of_memory: bool) -> String {
     }
 }
 
-/// Finds a percentage in a log line such as `Preparing spawn area: 45%`.
+/// Returns the percentage in a log line such as `Preparing spawn area: 45%`.
 fn percent(line: &str) -> Option<f64> {
     let before = &line[..line.find('%')?];
     let digits = before.rsplit(|character: char| !character.is_ascii_digit()).next()?;

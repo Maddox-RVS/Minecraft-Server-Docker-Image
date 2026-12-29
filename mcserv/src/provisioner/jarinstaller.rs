@@ -1,3 +1,5 @@
+//! Downloading and replacing the server jar.
+
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -12,22 +14,28 @@ use super::http;
 use super::jarfinder::{Checksum, JarDownload};
 use crate::server::STATE_DIR;
 
+/// The name of the server jar in the server folder.
 pub const JAR_NAME: &str = "server.jar";
+/// The name of the record of the installed jar in the state folder.
 const INSTALLED_NAME: &str = "installed.toml";
 
-/// Records which jar is in the server directory, so it's only downloaded when it changes.
+/// The record of the jar in the server folder.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstalledJar {
+    /// The Minecraft version of the jar.
     pub version: String,
+    /// The kind of server software.
     pub jar_type: JarType,
+    /// The lowest Java version that can run the jar.
     pub java_version: u32,
-    /// When this version came out, which decides how old servers need to be handled.
+    /// The release date of the version.
     pub released: String,
+    /// The build of the version, or an empty string for Vanilla.
     #[serde(default)]
     pub build: String,
 }
 
-/// Returns the installed jar, or `None` if there isn't a usable one.
+/// Returns the record of the installed jar, or `None` if the jar or a valid record is missing.
 pub fn installed_jar(server_dir: &Path) -> Option<InstalledJar> {
     if !server_dir.join(JAR_NAME).is_file() {
         return None;
@@ -36,7 +44,17 @@ pub fn installed_jar(server_dir: &Path) -> Option<InstalledJar> {
     toml::from_str(&text).ok()
 }
 
-/// Downloads and verifies a jar. The current jar is only replaced once the new one checks out.
+/// Downloads a jar and puts it in the place of the current one.
+///
+/// The current jar stays in place until the download is complete and its checksum matches. Without
+/// a checksum, the download has to be a readable zip archive.
+///
+/// `on_progress` receives the number of bytes downloaded and the total, which is 0 if it is not
+/// known. An error from it cancels the download.
+///
+/// # Errors
+///
+/// Returns an error if the download fails, is cancelled or is damaged, or a file cannot be written.
 pub fn install_jar(
     server_dir: &Path,
     download: &JarDownload,
@@ -62,14 +80,14 @@ pub fn install_jar(
         sha1.update(&buffer[..count]);
         sha256.update(&buffer[..count]);
         downloaded += count as u64;
-        on_progress(downloaded, total)?; // which is also how it gets cancelled
+        on_progress(downloaded, total)?; // an error from here cancels the download
     }
     file.sync_all()?;
 
     let intact = match &download.checksum {
         Checksum::Sha1(expected) => hex(&sha1.finalize()) == *expected,
         Checksum::Sha256(expected) => hex(&sha256.finalize()) == *expected,
-        // Without a checksum, at least make sure it's a whole jar
+        // A zip archive has its index at the end, so a partial jar cannot be opened
         Checksum::None => zip::ZipArchive::new(File::open(&part_path)?).is_ok(),
     };
     if !intact {
@@ -77,7 +95,7 @@ pub fn install_jar(
         bail!("the downloaded jar is damaged, try again");
     }
 
-    // Drop the old record first, so a crash in between means a fresh download, not a wrong version
+    // Without a record the jar is downloaded again, so a crash between these steps is harmless
     let installed_path = state_dir.join(INSTALLED_NAME);
     if installed_path.exists() {
         fs::remove_file(&installed_path)?;
@@ -87,6 +105,7 @@ pub fn install_jar(
     Ok(())
 }
 
+/// Formats bytes as lowercase hexadecimal.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

@@ -1,5 +1,6 @@
-//! The two folders the `files` login sees. Uploads wait there until they're imported, and
-//! downloads are cleared away after a while.
+//! The two folders that are shared over SFTP.
+//!
+//! Uploads stay until they are imported or deleted. Downloads are deleted after a while.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -14,31 +15,43 @@ use crate::protocol::Upload;
 use crate::server::transfer_dir;
 use crate::worlds::archive;
 
+/// How long files stay in the download folder.
 const KEPT: Duration = Duration::from_secs(5 * 60);
 
-/// What an upload looked like the last time it changed.
+/// The state of an upload when its size last changed.
 pub struct Seen {
+    /// The size in bytes.
     size: u64,
+    /// When the size last changed.
     since: Instant,
+    /// Whether the transfer was found to be finished.
     complete: bool,
 }
 
 impl Service {
-    /// Only accepts the name of something that's really in the upload folder.
+    /// Returns the path of an upload.
+    ///
+    /// Only names of existing entries are accepted, so the path is always inside the upload folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no such upload.
     pub fn upload_path(&self, name: &str) -> Result<PathBuf> {
         ensure!(names(&uploads_dir()).iter().any(|existing| existing == name), "that upload is gone");
         Ok(uploads_dir().join(name))
     }
 
+    /// Stops the countdown to emptying the download folder.
     pub fn hold_downloads(&self) {
         self.state().downloads_clear_at = None;
     }
 
+    /// Starts the countdown to emptying the download folder from the beginning.
     pub fn start_download_timer(&self) {
         self.state().downloads_clear_at = Some(Instant::now() + KEPT);
     }
 
-    /// Lists the uploads and notices when they stop changing.
+    /// Lists the uploads, and updates whether each transfer is finished.
     pub fn scan_uploads(&self) -> Vec<Upload> {
         let dir = uploads_dir();
         let names = names(&dir);
@@ -59,7 +72,7 @@ impl Service {
             .collect()
     }
 
-    /// Empties the download folder once its time is up. Returns what's in it.
+    /// Empties the download folder when its time is up, and returns the files in it.
     pub fn watch_downloads(&self) -> Vec<(String, u64)> {
         let dir = downloads_dir();
         let names = names(&dir);
@@ -74,13 +87,13 @@ impl Service {
             Some(at) if Instant::now() >= at => {
                 state.downloads_clear_at = None;
                 drop(state);
-                // A copy that's still going on keeps its open file, and finishes normally
+                // An SFTP transfer in progress keeps its open file and is not interrupted
                 names.iter().for_each(|name| {
                     remove(&dir.join(name)).ok();
                 });
                 return vec![];
             }
-            // Left over from before a restart, or put there by hand
+            // These files have no countdown yet, for example after a restart of the container
             None if !busy => state.downloads_clear_at = Some(Instant::now() + KEPT),
             _ => {}
         }
@@ -90,14 +103,17 @@ impl Service {
     }
 }
 
+/// Returns the path of the upload folder.
 fn uploads_dir() -> PathBuf {
     transfer_dir().join("upload")
 }
 
+/// Returns the path of the download folder.
 fn downloads_dir() -> PathBuf {
     transfer_dir().join("download")
 }
 
+/// Returns the sorted names of everything in a folder.
 fn names(dir: &Path) -> Vec<String> {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
     let mut names: Vec<String> = entries.filter_map(|entry| entry.file_name().into_string().ok()).collect();
@@ -105,6 +121,7 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Returns the size of a file, or of everything in a folder, in bytes.
 fn size(path: &Path) -> u64 {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => archive::folder_size(path),
@@ -113,14 +130,21 @@ fn size(path: &Path) -> u64 {
     }
 }
 
-/// Removes a file or folder, but never what a link points to.
+/// Removes a file or folder. For a link, only the link itself is removed.
+///
+/// # Errors
+///
+/// Returns an error if the path does not exist or cannot be removed.
 pub fn remove(path: &Path) -> Result<()> {
     let is_dir = fs::symlink_metadata(path)?.is_dir();
     if is_dir { fs::remove_dir_all(path) } else { fs::remove_file(path) }.context("could not remove the file")
 }
 
-/// SFTP doesn't say when it's done. Zips and jars end with an index, which only arrives last, so
-/// they can be recognized quickly. Anything else is done once it's been quiet for a while.
+/// Returns whether a transfer has finished, given how long the size has not changed.
+///
+/// SFTP does not announce the end of a transfer. Zip and jar files end with an index, so they are
+/// recognized after 2 seconds. Without the index they count as finished after 30 seconds, and other
+/// uploads after 8 seconds.
 fn is_complete(path: &Path, quiet: Duration) -> bool {
     let is_archive = path.extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("zip") || extension.eq_ignore_ascii_case("jar")
@@ -131,6 +155,7 @@ fn is_complete(path: &Path, quiet: Duration) -> bool {
     quiet >= Duration::from_secs(8)
 }
 
+/// Returns whether the last part of a file contains the end record of a zip archive.
 fn has_zip_index(path: &Path) -> bool {
     let read = || -> std::io::Result<Vec<u8>> {
         let mut file = File::open(path)?;

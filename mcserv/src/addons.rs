@@ -1,4 +1,4 @@
-//! Paper plugins and Fabric mods, which are jar files in a folder of their own.
+//! Paper plugins and Fabric mods, installed as jar files in the server folder.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -15,17 +15,23 @@ use zip::ZipArchive;
 use crate::provisioner::cfgmaker::JarType;
 use crate::server::server_dir;
 
+/// The maximum number of bytes read from a description file inside a jar.
 const MAX_DESCRIPTION: u64 = 1024 * 1024;
 
+/// An installed plugin or mod.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Addon {
+    /// The name of the jar file.
     pub file: String,
+    /// The name the jar gives itself, or its file name without the extension.
     pub name: String,
+    /// The version the jar gives itself, or an empty string.
     pub version: String,
+    /// The size of the jar file in bytes.
     pub size: u64,
 }
 
-/// The folder this jar type loads from, vanilla has none.
+/// Returns the name of the folder that a jar type loads its add-ons from, or `None` for Vanilla.
 pub fn folder(jar_type: JarType) -> Option<&'static str> {
     match jar_type {
         JarType::Vanilla => None,
@@ -34,11 +40,19 @@ pub fn folder(jar_type: JarType) -> Option<&'static str> {
     }
 }
 
+/// Returns the path of the folder that holds the add-ons of a jar type.
+///
+/// # Errors
+///
+/// Returns an error for [`JarType::Vanilla`], which has no such folder, or if `HOME` is not set.
 fn directory(jar_type: JarType) -> Result<PathBuf> {
     let folder = folder(jar_type).context("vanilla servers can't use plugins or mods")?;
     Ok(server_dir()?.join(folder))
 }
 
+/// Lists the installed add-ons of a jar type, sorted by name.
+///
+/// Returns an empty list if the folder does not exist or the jar type has no add-ons.
 pub fn list(jar_type: JarType) -> Vec<Addon> {
     let Ok(dir) = directory(jar_type) else { return vec![] };
     let mut addons: Vec<Addon> = fs::read_dir(dir)
@@ -59,13 +73,21 @@ pub fn list(jar_type: JarType) -> Vec<Addon> {
     addons
 }
 
+/// Returns whether a file name ends in `.jar` and does not start with a dot.
 fn is_jar(name: &str) -> bool {
     !name.starts_with('.') && name.len() > 4 && name.to_lowercase().ends_with(".jar")
 }
 
+/// The software a jar is made for, its name and its version.
 type Description = (JarType, String, String);
 
-/// Like `describe`, but only opens a jar again once it changed, as the list is made every second.
+/// Returns the result of [`describe`], and reads a jar only once per `state`.
+///
+/// `state` is the file's size and modification time.
+///
+/// # Errors
+///
+/// Returns an empty error if [`describe`] fails. Failures are remembered as well.
 fn remembered(path: &Path, state: (u64, Option<SystemTime>)) -> Result<Description, ()> {
     type Known = HashMap<PathBuf, ((u64, Option<SystemTime>), Result<Description, ()>)>;
     static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
@@ -80,7 +102,12 @@ fn remembered(path: &Path, state: (u64, Option<SystemTime>)) -> Result<Descripti
     }
 }
 
-/// Reads what a jar is made for, its name and its version.
+/// Reads the software a jar is made for, its name and its version from the description inside it.
+///
+/// # Errors
+///
+/// Returns an error if the file is not a readable zip archive, or contains neither a plugin nor a
+/// mod description.
 fn describe(path: &Path) -> Result<Description> {
     let mut jar = ZipArchive::new(BufReader::new(File::open(path)?)).context("the file is damaged or incomplete")?;
     let mut text = |name: &str| {
@@ -96,7 +123,7 @@ fn describe(path: &Path) -> Result<Description> {
         return Ok((JarType::Paper, value("name"), value("version")));
     }
     if let Some(json) = text("fabric.mod.json") {
-        // Some mods have line breaks inside their descriptions, which strict JSON doesn't allow
+        // Some mods have raw line breaks inside strings, which strict JSON does not allow
         let json: Value = serde_json::from_str(&json.replace(['\n', '\r', '\t'], " ")).unwrap_or_default();
         let value = |key: &str| json[key].as_str().unwrap_or_default().to_string();
         let name = if json["name"].is_string() { value("name") } else { value("id") };
@@ -105,7 +132,13 @@ fn describe(path: &Path) -> Result<Description> {
     bail!("this jar is neither a Paper plugin nor a Fabric mod")
 }
 
-/// Checks an uploaded jar, and returns it along with the installed files it would replace.
+/// Checks an uploaded jar, and returns it with the file names of the installed jars it would
+/// replace.
+///
+/// # Errors
+///
+/// Returns an error if the upload is not a regular `.jar` file, cannot be read, or is made for
+/// another jar type.
 pub fn check(upload: &Path, jar_type: JarType) -> Result<(Addon, Vec<String>)> {
     let file = upload.file_name().and_then(|name| name.to_str()).context("the upload has an unreadable name")?;
     let metadata = fs::symlink_metadata(upload).context("the upload is gone")?;
@@ -125,6 +158,15 @@ pub fn check(upload: &Path, jar_type: JarType) -> Result<(Addon, Vec<String>)> {
     Ok((addon, replaced))
 }
 
+/// Installs an uploaded jar and removes the installed files it replaces.
+///
+/// The jar is copied under a temporary name first and then renamed, so the folder never holds a
+/// partial jar under its final name.
+///
+/// # Errors
+///
+/// Returns an error if [`check`] refuses the upload, the disk has too little space, or a file
+/// cannot be copied, removed or renamed.
 pub fn install(upload: &Path, jar_type: JarType) -> Result<Addon> {
     let (addon, replaced) = check(upload, jar_type)?;
     let dir = directory(jar_type)?;
@@ -143,6 +185,11 @@ pub fn install(upload: &Path, jar_type: JarType) -> Result<Addon> {
     Ok(addon)
 }
 
+/// Deletes an installed add-on by its file name.
+///
+/// # Errors
+///
+/// Returns an error if the add-on is not installed or its file cannot be deleted.
 pub fn delete(jar_type: JarType, file: &str) -> Result<()> {
     ensure!(list(jar_type).iter().any(|addon| addon.file == file), "that file doesn't exist anymore");
     fs::remove_file(directory(jar_type)?.join(file)).context("could not delete the file")

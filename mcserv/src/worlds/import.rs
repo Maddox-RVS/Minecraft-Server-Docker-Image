@@ -1,4 +1,4 @@
-//! Checks uploaded worlds before they're allowed into the world list.
+//! Checking uploaded worlds before they are imported.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,18 +8,22 @@ use anyhow::{Context, Result, bail, ensure};
 use super::archive;
 use crate::server::level::{self, Level};
 
+/// The maximum depth at which worlds and region files are searched for.
 const MAX_DEPTH: usize = 5;
 
-/// Where a world's folders are, before they've moved to their final place.
+/// The locations of a world's folders before they are moved into place.
 #[derive(Debug, PartialEq)]
 pub struct Layout {
+    /// The folder with the world's `level.dat`.
     pub main: PathBuf,
+    /// The separate folder of the Nether, if there is one.
     pub nether: Option<PathBuf>,
+    /// The separate folder of the End, if there is one.
     pub end: Option<PathBuf>,
 }
 
 impl Layout {
-    /// The folders together with what goes after the world's name.
+    /// Returns the folders, each with the suffix that follows the world's name.
     pub fn folders(&self) -> impl Iterator<Item = (&Path, &'static str)> {
         [(Some(&self.main), ""), (self.nether.as_ref(), "_nether"), (self.end.as_ref(), "_the_end")]
             .into_iter()
@@ -27,17 +31,29 @@ impl Layout {
     }
 }
 
-/// A world that passed every check and is waiting to be imported.
+/// A world that passed the check.
 #[derive(Debug)]
 pub struct Checked {
+    /// The holding folder, which contains everything else.
     pub staging: PathBuf,
+    /// Where the world's folders are.
     pub layout: Layout,
+    /// What the world's `level.dat` says.
     pub level: Level,
+    /// The name of the world's folder.
     pub name: String,
+    /// Whether the world contains any terrain.
     pub has_chunks: bool,
 }
 
-/// Copies or unpacks an upload into a holding folder and looks at what's inside.
+/// Copies or unpacks an upload into a holding folder, and examines what is inside.
+///
+/// The holding folder is removed if the check fails.
+///
+/// # Errors
+///
+/// Returns an error if the upload cannot be read or copied, or does not contain exactly one Java
+/// Edition world.
 pub fn check(upload: &Path, progress: impl FnMut(u64, u64)) -> Result<Checked> {
     let staging = archive::new_staging("import")?;
     let result = check_in(upload, &staging, progress);
@@ -47,10 +63,15 @@ pub fn check(upload: &Path, progress: impl FnMut(u64, u64)) -> Result<Checked> {
     result
 }
 
+/// Fills the holding folder for [`check`] and examines its contents.
+///
+/// # Errors
+///
+/// Returns an error in the same cases as [`check`].
 fn check_in(upload: &Path, staging: &Path, mut progress: impl FnMut(u64, u64)) -> Result<Checked> {
     let metadata = fs::symlink_metadata(upload).context("the upload is gone")?;
     let upload_name = upload.file_name().and_then(|name| name.to_str()).context("the upload has an unreadable name")?;
-    // Named after the upload, for when level.dat is right at the top
+    // The folder gives the world its name if level.dat is at the top level of the upload
     let root = staging.join(folder_name(upload_name));
     fs::create_dir_all(&root)?;
     if metadata.is_dir() {
@@ -79,13 +100,17 @@ fn check_in(upload: &Path, staging: &Path, mut progress: impl FnMut(u64, u64)) -
     Ok(Checked { staging: staging.into(), layout, level, name, has_chunks })
 }
 
-/// `Castle.zip` holds the world `Castle`.
+/// Returns the name of the folder for an upload: its own name without `.zip`.
 fn folder_name(upload: &str) -> &str {
     let name = if upload.to_lowercase().ends_with(".zip") { &upload[..upload.len() - 4] } else { upload };
     if name.trim_matches('.').is_empty() { "world" } else { name }
 }
 
-/// Finds the one world in a folder, wherever it was put.
+/// Finds the only world in a folder, at any depth up to [`MAX_DEPTH`].
+///
+/// # Errors
+///
+/// Returns an error if there is no world, more than one world, or a Bedrock Edition world.
 pub fn find_layout(root: &Path) -> Result<Layout> {
     let mut found = vec![];
     find_levels(root, 0, &mut found)?;
@@ -109,6 +134,11 @@ pub fn find_layout(root: &Path) -> Result<Layout> {
     }
 }
 
+/// Collects the folders that contain a `level.dat`, without looking inside them any further.
+///
+/// # Errors
+///
+/// Returns an error if a folder cannot be read or contains a Bedrock Edition world.
 fn find_levels(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) -> Result<()> {
     if dir.join("level.dat").is_file() {
         ensure!(
@@ -128,7 +158,8 @@ fn find_levels(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) -> Result<()>
     Ok(())
 }
 
-/// Whether there's any terrain, in a `region` folder in the world or one of its dimensions.
+/// Returns whether a folder contains region files, in a `region` folder at any depth up to
+/// [`MAX_DEPTH`].
 fn contains_chunks(dir: &Path, depth: usize) -> bool {
     fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
         let path = entry.path();

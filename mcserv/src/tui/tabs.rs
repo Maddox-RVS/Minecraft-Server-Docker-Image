@@ -1,4 +1,4 @@
-//! What's in each tab, and what happens when it's used.
+//! The items in each tab, and what they do.
 
 use super::app::App;
 use super::popup::{Choice, Confirm, Entry, Input, InputKind, Menu, NewWorldForm, Popup, UploadPopup, VersionPicker};
@@ -10,19 +10,29 @@ use crate::server::properties;
 use crate::worlds::archive::size_text;
 use crate::worlds::WorldState;
 
+/// A page of the TUI.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
+    /// The state of the server, and its version.
     Server,
+    /// The server's output and a line for commands.
     Console,
+    /// The players and the lists they are on.
     Players,
+    /// The worlds.
     Worlds,
+    /// The backups of the active world.
     Backups,
+    /// The plugins or mods.
     Addons,
+    /// The options in `server.properties`.
     Settings,
+    /// The measurements of the machine.
     Diagnostics,
 }
 
 impl Tab {
+    /// Every tab, in the order they are shown.
     pub const ALL: [Tab; 8] = [
         Tab::Server,
         Tab::Console,
@@ -34,10 +44,12 @@ impl Tab {
         Tab::Diagnostics,
     ];
 
+    /// Returns the tab that is `step` places further, wrapping around at the ends.
     pub fn next(self, step: isize) -> Tab {
         Self::ALL[(self as isize + step).rem_euclid(Self::ALL.len() as isize) as usize]
     }
 
+    /// Returns the name to show, which depends on the jar type for [`Tab::Addons`].
     pub fn label(self, jar_type: JarType) -> &'static str {
         match self {
             Tab::Server => "Server",
@@ -53,31 +65,50 @@ impl Tab {
     }
 }
 
-/// Something that can be focused or clicked.
+/// An item that can be focused or clicked.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
+    /// The button that starts, cancels or stops the server.
     Power,
+    /// The button that restarts the server.
     Restart,
+    /// The choice of the jar type.
     JarType,
+    /// The choice of the version.
     Version,
+    /// The whitelist switch.
     Whitelist,
+    /// The button that adds a player.
     AddPlayer,
+    /// The player with this name.
     Player(String),
+    /// The switch of a player for one list.
     TogglePlayer(String, List),
+    /// The button that creates a world.
     NewWorld,
+    /// The button that uploads a world.
     UploadWorld,
+    /// The world with this name.
     World(String),
+    /// The button that makes a backup.
     BackUp,
+    /// The time between automatic backups.
     BackupTimer,
+    /// The number of backups to keep.
     BackupKeep,
+    /// The backup with this file name.
     Backup(String),
+    /// The button that uploads a plugin or mod.
     UploadAddon,
+    /// The plugin or mod with this file name.
     Addon(String),
+    /// The option with this name in `server.properties`.
     Property(String),
+    /// The line that shows or hides the advanced settings.
     Advanced,
 }
 
-/// The choices for the backup timer, in minutes.
+/// The choices for the time between automatic backups, in minutes, with their labels.
 pub const TIMERS: [(u64, &str); 9] = [
     (0, "Off"),
     (30, "Every 30 minutes"),
@@ -90,7 +121,7 @@ pub const TIMERS: [(u64, &str); 9] = [
     (10080, "Every week"),
 ];
 
-/// The settings most people look for, with what they do.
+/// The common settings: the name of the option, its label and a hint.
 pub const COMMON: [(&str, &str, &str); 14] = [
     ("motd", "Server description", "Shown in the server list"),
     ("difficulty", "Difficulty", ""),
@@ -108,15 +139,20 @@ pub const COMMON: [(&str, &str, &str); 14] = [
     ("resource-pack", "Resource pack", "Link to a pack"),
 ];
 
-/// How a setting is changed, which follows from its value.
+/// The control that changes a setting.
 #[derive(Debug, PartialEq)]
 pub enum Control {
+    /// A switch that is on or off.
     Switch(bool),
+    /// A list of values, with the position of the current one.
     Choice(&'static [&'static str], usize),
+    /// A whole number.
     Number(i64),
+    /// Free text.
     Text,
 }
 
+/// Returns the control that fits an option and its current value.
 pub fn control(key: &str, value: &str) -> Control {
     if let Some(choices) = properties::choices(key) {
         let name = properties::native_value(key, value, "9999");
@@ -130,7 +166,7 @@ pub fn control(key: &str, value: &str) -> Control {
     }
 }
 
-/// The settings in the order they're shown: the common ones, then the rest by name.
+/// Returns the common settings in the order of [`COMMON`], and the other settings sorted by name.
 pub fn settings(app: &App) -> (Vec<&(String, String)>, Vec<&(String, String)>) {
     let all = &app.snapshot.properties;
     let common = COMMON.iter().filter_map(|(key, ..)| all.iter().find(|(name, _)| name == key)).collect();
@@ -139,11 +175,12 @@ pub fn settings(app: &App) -> (Vec<&(String, String)>, Vec<&(String, String)>) {
     (common, advanced)
 }
 
+/// Returns the selected jar type.
 pub fn jar_type(app: &App) -> JarType {
     app.snapshot.config.as_ref().map(|config| config.server.jar_type).unwrap_or_default()
 }
 
-/// Everything in the open tab that the arrow keys go through.
+/// Returns the items of the open tab, in the order that the arrow keys move through them.
 pub fn items(app: &App) -> Vec<Act> {
     let snapshot = &app.snapshot;
     match app.tab {
@@ -188,7 +225,10 @@ pub fn items(app: &App) -> Vec<Act> {
     }
 }
 
-/// Uses an item. A step of -1 or 1 changes it to the previous or next value, 0 means it was pressed.
+/// Uses an item.
+///
+/// A `step` of -1 or 1 changes the item to its previous or next value. A `step` of 0 means that it
+/// was pressed.
 pub fn act(app: &mut App, act: Act, step: isize) {
     if app.snapshot.config.is_none() && !matches!(act, Act::Power | Act::Advanced) {
         let reason = app.snapshot.config_error.clone();
@@ -256,11 +296,12 @@ pub fn act(app: &mut App, act: Act, step: isize) {
     }
 }
 
+/// Starts, cancels, stops or kills the server, depending on its state.
 fn power(app: &mut App) {
     let online = app.snapshot.players.map_or(0, |players| players.online);
     let busy = app.snapshot.main_job.is_some();
     match app.snapshot.phase {
-        Phase::Stopped if busy => app.send(Command::Stop), // cancels a start that's still preparing
+        Phase::Stopped if busy => app.send(Command::Stop), // cancels a start that is still preparing
         Phase::Stopped => {
             let command = Command::Start { accept_risk: app.snapshot.risk.is_some() };
             confirm_start(app, "Start server", "Start", command);
@@ -285,11 +326,13 @@ fn power(app: &mut App) {
     }
 }
 
+/// Returns the start of a sentence about a number of players.
 fn player_count(count: u64) -> String {
     if count == 1 { "1 player is".into() } else { format!("{count} players are") }
 }
 
-/// Starts or restarts right away, unless there's something to warn about.
+/// Sends a command that starts the server, after a confirmation if there is something to warn
+/// about.
 fn confirm_start(app: &mut App, title: &str, yes: &str, command: Command) {
     let mut warnings = vec![];
     if let Some(risk) = &app.snapshot.risk {
@@ -305,6 +348,7 @@ fn confirm_start(app: &mut App, title: &str, yes: &str, command: Command) {
     app.popups.push(Popup::Confirm(Confirm::new(title, warnings.join("\n\n"), yes, Choice::Send(command))));
 }
 
+/// Puts a player on a list or takes them off it. A ban has to be confirmed.
 fn toggle_player(app: &mut App, name: &str, list: List) {
     let Some(player) = app.snapshot.player_list.iter().find(|player| player.name == name) else { return };
     let listed = match list {
@@ -320,6 +364,7 @@ fn toggle_player(app: &mut App, name: &str, list: List) {
     app.send(command);
 }
 
+/// Opens the menu of a player.
 fn player_menu(app: &mut App, name: &str) {
     let Some(player) = app.snapshot.player_list.iter().find(|player| player.name == name).cloned() else { return };
     let set = |list, listed| Choice::Send(Command::SetPlayer { name: name.into(), list, listed });
@@ -346,6 +391,7 @@ fn player_menu(app: &mut App, name: &str) {
     app.popups.push(Popup::Menu(Menu { title: name.into(), lines: vec![], entries, selected: 0 }));
 }
 
+/// Opens the menu of a world.
 fn world_menu(app: &mut App, name: &str) {
     let Some(world) = app.snapshot.worlds.iter().find(|world| world.name == name).cloned() else { return };
     let stopped = app.snapshot.phase == Phase::Stopped;
@@ -398,6 +444,7 @@ fn world_menu(app: &mut App, name: &str) {
     app.popups.push(Popup::Menu(Menu { title: name.into(), lines, entries, selected: 0 }));
 }
 
+/// Opens the menu of a backup.
 fn backup_menu(app: &mut App, file: &str) {
     let Some(backup) = app.snapshot.backups.iter().find(|backup| backup.file == file).cloned() else { return };
     let world = app.snapshot.active_world.clone();
@@ -426,6 +473,7 @@ fn backup_menu(app: &mut App, file: &str) {
     app.popups.push(Popup::Menu(Menu { title: "Backup".into(), lines, entries, selected: 0 }));
 }
 
+/// Changes the timer or the number of backups, or opens a popup for it if `step` is 0.
 fn change_backups(app: &mut App, timer: bool, step: isize) {
     let Some(config) = &mut app.snapshot.config else { return };
     let backups = &mut config.backups;
@@ -451,6 +499,7 @@ fn change_backups(app: &mut App, timer: bool, step: isize) {
     app.send(command);
 }
 
+/// Changes an option by one step, or opens a popup if its value has to be typed.
 fn change_property(app: &mut App, key: &str, step: isize) {
     let Some((_, value)) = app.snapshot.properties.iter_mut().find(|(name, _)| name == key) else { return };
     if key == "online-mode" && value == "true" {
@@ -465,7 +514,7 @@ fn change_property(app: &mut App, key: &str, step: isize) {
             let step = if step == 0 { 1 } else { step };
             choices[(index as isize + step).rem_euclid(choices.len() as isize) as usize].into()
         }
-        // Where a negative number means something, it can be typed
+        // Steps do not go below 0, but a negative number can be typed
         Control::Number(number) if step != 0 => number.saturating_add(step as i64).max(number.min(0)).to_string(),
         Control::Text if step != 0 => return,
         _ => {
@@ -474,7 +523,7 @@ fn change_property(app: &mut App, key: &str, step: isize) {
             return app.popups.push(input);
         }
     };
-    *value = new.clone(); // shown right away, the service confirms it a moment later
+    *value = new.clone(); // shows the change before the service confirms it
     app.send(Command::SetProperty { key: key.into(), value: new });
 }
 

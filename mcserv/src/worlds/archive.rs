@@ -1,5 +1,6 @@
-//! Packs and unpacks zip files, and copies folders. Compression is spread over half the processor's
-//! cores at low priority, so the game keeps the rest.
+//! Packing and unpacking zip files, and copying folders.
+//!
+//! Compression uses half of the processor's cores at a low priority.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -16,17 +17,23 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::server::staging_dir;
 
-/// Set when the container is stopping, so long jobs end early.
+/// Whether the container is stopping, which ends all work in this module.
 pub static CANCELLED: AtomicBool = AtomicBool::new(false);
 
-/// Always left free, as a full disk can damage the world that's being played.
+/// The disk space that always stays free, in bytes. A full disk can damage the active world.
 pub const RESERVED_SPACE: u64 = 512 * 1024 * 1024;
-/// Files above this are compressed straight into the archive instead of in memory first.
+/// The size in bytes up to which files are compressed in memory.
 const IN_MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
+/// The maximum number of files in an archive that is unpacked.
 const MAX_ENTRIES: usize = 1_000_000;
-/// Changes all the time, belongs to a running server, or is litter from other computers.
+/// The names that are left out: the lock of a running server, and files of other operating systems.
 const SKIPPED: [&str; 4] = ["session.lock", ".DS_Store", "Thumbs.db", "__MACOSX"];
 
+/// Checks whether work can go on.
+///
+/// # Errors
+///
+/// Returns an error if [`CANCELLED`] is set.
 fn check_cancelled() -> io::Result<()> {
     if CANCELLED.load(Ordering::Relaxed) {
         return Err(io::Error::other("the container is stopping"));
@@ -34,7 +41,11 @@ fn check_cancelled() -> io::Result<()> {
     Ok(())
 }
 
-/// Creates an empty folder for unfinished work.
+/// Creates an empty folder for unfinished work. `purpose` becomes part of its name.
+///
+/// # Errors
+///
+/// Returns an error if the folder cannot be created.
 pub fn new_staging(purpose: &str) -> Result<PathBuf> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let number = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -43,11 +54,21 @@ pub fn new_staging(purpose: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Returns the free space on the disk that holds a path, in bytes.
+///
+/// # Errors
+///
+/// Returns an error if the disk cannot be examined.
 pub fn free_space(path: &Path) -> Result<u64> {
     let disk = rustix::fs::statvfs(path).with_context(|| format!("could not check the disk of {}", path.display()))?;
     Ok(disk.f_bavail * disk.f_frsize)
 }
 
+/// Checks that a disk has room for `needed` bytes on top of [`RESERVED_SPACE`].
+///
+/// # Errors
+///
+/// Returns an error if the room is not there or the disk cannot be examined.
 pub fn ensure_space(path: &Path, needed: u64) -> Result<()> {
     let free = free_space(path)?;
     ensure!(
@@ -59,6 +80,7 @@ pub fn ensure_space(path: &Path, needed: u64) -> Result<()> {
     Ok(())
 }
 
+/// Formats a number of bytes with a fitting unit.
 pub fn size_text(bytes: u64) -> String {
     match bytes {
         0..1_000_000 => format!("{} KB", bytes.div_ceil(1000)),
@@ -67,14 +89,25 @@ pub fn size_text(bytes: u64) -> String {
     }
 }
 
+/// A file or folder to pack.
 pub struct Entry {
+    /// Where the file is.
     path: PathBuf,
+    /// The name in the archive.
     name: String,
+    /// The size in bytes, or 0 for a folder.
     size: u64,
+    /// Whether this is a folder.
     is_dir: bool,
 }
 
-/// Lists a folder's contents as they'd be named in an archive. Links are left out.
+/// Lists a folder and everything in it, with the names they get in an archive.
+///
+/// Links are left out, and so are files that disappear in the meantime.
+///
+/// # Errors
+///
+/// Returns an error if a folder cannot be read.
 fn entries(root: &Path, prefix: &str) -> Result<Vec<Entry>> {
     let mut found = vec![Entry { path: root.into(), name: prefix.into(), size: 0, is_dir: true }];
     let mut index = 0;
@@ -82,7 +115,7 @@ fn entries(root: &Path, prefix: &str) -> Result<Vec<Entry>> {
         if found[index].is_dir {
             let (path, name) = (found[index].path.clone(), found[index].name.clone());
             let listing = match fs::read_dir(&path) {
-                // Deleted by the server in the meantime
+                // The server deleted the folder in the meantime
                 Err(error) if index > 0 && error.kind() == io::ErrorKind::NotFound => {
                     index += 1;
                     continue;
@@ -92,7 +125,7 @@ fn entries(root: &Path, prefix: &str) -> Result<Vec<Entry>> {
             for entry in listing {
                 let entry = entry?;
                 let Ok(file_name) = entry.file_name().into_string() else { continue };
-                let Ok(metadata) = entry.metadata() else { continue }; // deleted in the meantime
+                let Ok(metadata) = entry.metadata() else { continue }; // the server deleted it in the meantime
                 if SKIPPED.contains(&file_name.as_str()) || !(metadata.is_dir() || metadata.is_file()) {
                     continue;
                 }
@@ -109,18 +142,27 @@ fn entries(root: &Path, prefix: &str) -> Result<Vec<Entry>> {
     Ok(found)
 }
 
+/// Returns the size of everything in a folder in bytes, or 0 if it cannot be read.
 pub fn folder_size(path: &Path) -> u64 {
     entries(path, "").map(|entries| entries.iter().map(|entry| entry.size).sum()).unwrap_or(0)
 }
 
-/// When anything in a folder was last written to.
+/// Returns when a folder or anything in it was last modified.
 pub fn last_change(folder: &Path) -> Option<SystemTime> {
     let files = entries(folder, "").ok()?;
     files.iter().filter_map(|entry| fs::metadata(&entry.path).ok()?.modified().ok()).max()
 }
 
-/// Copies a folder that a running server may still write to. Whatever changed in the meantime is
-/// copied again, as a file that's written during its copy ends up as a mix of old and new.
+/// Copies a folder that a running server can still write to.
+///
+/// Files that change during the copy are copied again, in up to ten passes.
+///
+/// `progress` receives the size of each file after its first copy.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be copied, the files keep changing, or the container is
+/// stopping.
 pub fn copy_folder(from: &Path, to: &Path, mut progress: impl FnMut(u64)) -> Result<()> {
     const MAX_PASSES: usize = 10;
     let mut copied: HashMap<PathBuf, (SystemTime, u64)> = HashMap::new();
@@ -155,7 +197,7 @@ pub fn copy_folder(from: &Path, to: &Path, mut progress: impl FnMut(u64)) -> Res
                 Err(error) => return Err(error).with_context(|| format!("could not copy {}", entry.name)),
             }
         }
-        // Someone exploring keeps changing files, so in the end it's enough that each one is whole
+        // Exploring players keep changing files, so the last pass only needs every file to be whole
         if !changed || !torn && pass + 1 >= MAX_PASSES {
             return Ok(());
         }
@@ -166,16 +208,19 @@ pub fn copy_folder(from: &Path, to: &Path, mut progress: impl FnMut(u64)) -> Res
     bail!("the files kept changing while they were copied, try again in a moment")
 }
 
+/// Returns the number of threads for compression: half the cores, and at least one.
 pub fn worker_count() -> usize {
     (thread::available_parallelism().map_or(1, usize::from) / 2).max(1)
 }
 
-/// Lets everything else on the machine go first.
+/// Gives the current thread the lowest priority.
 fn lower_priority() {
     rustix::process::setpriority_process(Some(rustix::thread::gettid()), 19).ok();
 }
 
-/// World files are compressed already, so squeezing harder costs a lot and saves next to nothing.
+/// Returns the options for compressing a file of this size.
+///
+/// World files are already compressed, so the fastest level is used.
 fn options(size: u64) -> SimpleFileOptions {
     SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
@@ -183,8 +228,16 @@ fn options(size: u64) -> SimpleFileOptions {
         .large_file(size >= u64::from(u32::MAX) / 2)
 }
 
-/// Packs folders into a zip, each under its own name. The file only appears once it's complete.
-/// `rename` can put files somewhere else in it, or leave them out.
+/// Packs folders into a zip file, each under its own name.
+///
+/// The file gets its final name once it is complete. `rename` receives each name in the archive,
+/// and returns the name to use or `None` to leave the file out.
+///
+/// `progress` receives the number of bytes packed and the total.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be read or written, or the container is stopping.
 pub fn pack(
     folders: &[(PathBuf, String)],
     target: &Path,
@@ -202,6 +255,11 @@ pub fn pack(
     result
 }
 
+/// Writes the archive for [`pack`] to the unfinished file `part`.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be read or written, or the container is stopping.
 fn pack_into(
     folders: &[(PathBuf, String)],
     part: &Path,
@@ -228,7 +286,7 @@ fn pack_into(
     let failed = AtomicBool::new(false);
     let mut done = 0;
     thread::scope(|scope| -> Result<()> {
-        // Little waits in memory at once, as Minecraft needs most of what the container can use
+        // The small limit keeps memory use low, because Minecraft needs most of the memory
         let (sender, results) = sync_channel::<Result<(Vec<u8>, u64)>>(2);
         for _ in 0..workers {
             let (sender, next, small, failed) = (sender.clone(), &next, &small, &failed);
@@ -256,7 +314,7 @@ fn pack_into(
         let result = collect();
         if result.is_err() {
             failed.store(true, Ordering::Relaxed);
-            for _ in &results {} // lets workers that are waiting to hand something over finish
+            for _ in &results {} // unblocks the workers that wait to send a result
         }
         result
     })?;
@@ -281,7 +339,11 @@ fn pack_into(
     Ok(())
 }
 
-/// Compresses one file into a little archive of its own, which can be copied over as it is.
+/// Compresses one file into an archive of its own, and returns it with the file's original size.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or the container is stopping.
 fn compressed(entry: &Entry) -> Result<(Vec<u8>, u64)> {
     check_cancelled()?;
     let mut file = File::open(&entry.path).with_context(|| format!("could not read {}", entry.name))?;
@@ -291,8 +353,17 @@ fn compressed(entry: &Entry) -> Result<(Vec<u8>, u64)> {
     Ok((zip.finish()?.into_inner(), size))
 }
 
-/// Unpacks an archive nobody vouches for: nothing can end up outside the target folder, links are
-/// refused, and it can't grow beyond the size it claims or the space there is.
+/// Unpacks an archive from an untrusted source.
+///
+/// Paths outside the target folder and links are refused. The files cannot take up more space than
+/// the archive claims, and that much has to be free.
+///
+/// `progress` receives the number of bytes unpacked and the total.
+///
+/// # Errors
+///
+/// Returns an error if the archive is damaged, encrypted or unsafe, the disk has too little space,
+/// a file cannot be written, or the container is stopping.
 pub fn unpack(source: &Path, target: &Path, mut progress: impl FnMut(u64, u64)) -> Result<()> {
     let file = File::open(source).with_context(|| format!("could not open {}", source.display()))?;
     let mut archive = ZipArchive::new(BufReader::new(file)).context("the zip file is damaged or incomplete")?;
@@ -343,6 +414,11 @@ pub fn unpack(source: &Path, target: &Path, mut progress: impl FnMut(u64, u64)) 
     Ok(())
 }
 
+/// Converts a name in an archive to a relative path.
+///
+/// # Errors
+///
+/// Returns an error if the path is absolute, contains a drive letter, or leaves the target folder.
 fn safe_path(name: &str) -> Result<PathBuf> {
     let mut path = PathBuf::new();
     if name.starts_with(['/', '\\']) || name.contains('\0') {

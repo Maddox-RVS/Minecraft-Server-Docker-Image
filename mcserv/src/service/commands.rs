@@ -1,4 +1,4 @@
-//! Everything the TUI can ask for.
+//! The commands that the service accepts from the TUI.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,7 +18,9 @@ use crate::server::players::{self, List};
 use crate::server::{properties, server_dir, session, state_dir};
 use crate::worlds::{self, backups};
 
-/// Managed elsewhere in the TUI, or fixed by the container.
+/// The options that the Settings tab does not show.
+///
+/// The service sets them itself or changes them through other commands.
 pub const HIDDEN_PROPERTIES: [&str; 9] = [
     "server-port",
     "server-ip",
@@ -31,7 +33,7 @@ pub const HIDDEN_PROPERTIES: [&str; 9] = [
     "white-list",
 ];
 
-/// What to show before the server has written its own list.
+/// The options to show until the server has written its own list, with their default values.
 pub const FIRST_PROPERTIES: [(&str, &str); 8] = [
     ("motd", "A Minecraft Server"),
     ("difficulty", "easy"),
@@ -44,6 +46,14 @@ pub const FIRST_PROPERTIES: [(&str, &str); 8] = [
 ];
 
 impl Service {
+    /// Carries out a command.
+    ///
+    /// Longer work is started in the background. In that case the method returns as soon as the
+    /// work is accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command is invalid, conflicts with work in progress, or fails.
     pub fn execute(self: &Arc<Self>, command: Command) -> Result<()> {
         match command {
             Command::Start { accept_risk } => self.begin_start(accept_risk, false),
@@ -52,7 +62,7 @@ impl Service {
             Command::Restart { accept_risk } => self.begin_restart(accept_risk),
             Command::SetJarType(jar_type) => self.set_jar_type(jar_type),
             Command::SetVersion(version) => {
-                // Someone else can have picked another jar type in the meantime
+                // Another login can have selected another jar type in the meantime
                 let jar_type = self.jar_type()?;
                 ensure!(
                     self.versions(jar_type)?.iter().any(|offered| offered.id == version),
@@ -70,7 +80,7 @@ impl Service {
                     config.backups.every = every;
                     config.backups.keep = keep;
                 })?;
-                // A new timer counts from now
+                // A changed timer starts counting from now
                 if before != Some(every) { self.note_backup_time() } else { Ok(()) }
             }
             Command::Console(command) => self.type_command(&command),
@@ -118,7 +128,15 @@ impl Service {
         }
     }
 
-    /// Keeps the version if the new jar type has it too, and takes its newest one otherwise.
+    /// Selects a jar type, and a version that it offers.
+    ///
+    /// The current version is kept if the jar type offers it. Otherwise the newest version that is
+    /// not a preview is selected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the version list is not available or empty, or the config cannot be
+    /// saved.
     fn set_jar_type(&self, jar_type: JarType) -> Result<()> {
         let versions = self.versions(jar_type)?;
         let current = self.state().config.as_ref().context("the config isn't available yet")?.server.version.clone();
@@ -136,8 +154,16 @@ impl Service {
         Ok(())
     }
 
+    /// Sends a command to the server's console and adds it to the log.
+    ///
+    /// Slashes at the start are removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command is longer than 1000 bytes, or the server is not running or
+    /// cannot be reached.
     fn type_command(&self, command: &str) -> Result<()> {
-        // Slashes are for the chat, old versions don't know what to do with them here
+        // Old versions do not accept a slash before a command in the console
         let command = command.trim().trim_start_matches('/');
         if command.is_empty() {
             return Ok(());
@@ -149,15 +175,26 @@ impl Service {
         session::send(command)
     }
 
+    /// Turns the whitelist on or off, through the console if the server is running.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server is starting or stopping, or the change cannot be made.
     fn set_whitelist(&self, on: bool) -> Result<()> {
         if self.accepts_commands()? {
             session::send(if on { "whitelist on" } else { "whitelist off" })?;
-            thread::sleep(Duration::from_millis(400)); // for the server to update its files
+            thread::sleep(Duration::from_millis(400)); // the next snapshot reads the files that the server updates now
             return Ok(());
         }
         self.set_properties(BTreeMap::from([("white-list".into(), on.to_string())]))
     }
 
+    /// Puts a player on a list or takes them off it, through the console if the server is running.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is invalid, the account does not exist, the server is starting
+    /// or stopping, or the change cannot be made.
     fn set_player(&self, name: &str, list: List, listed: bool) -> Result<()> {
         ensure!(players::is_valid_name(name), "player names have up to 16 letters, numbers and underscores");
         let dir = server_dir()?;
@@ -173,7 +210,12 @@ impl Service {
         Ok(())
     }
 
-    /// Whether to go through the console. While starting or stopping, neither way is safe.
+    /// Returns whether changes go through the console, rather than straight into the server's
+    /// files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error while the server is starting or stopping, or other work involves it.
     fn accepts_commands(&self) -> Result<bool> {
         let state = self.state();
         match state.phase() {
@@ -183,12 +225,23 @@ impl Service {
         }
     }
 
-    /// The version whose files are in the server folder, which isn't always the selected one.
+    /// Returns the release date of the installed version.
+    ///
+    /// If no jar is installed, this is the release date of the selected version.
     pub fn installed_released(&self) -> String {
         let installed = server_dir().ok().and_then(|dir| jarinstaller::installed_jar(&dir));
         installed.map_or_else(|| self.state().snapshot.released.clone(), |jar| jar.released)
     }
 
+    /// Makes a world the active one.
+    ///
+    /// While the server is running, the change waits for the next start. With `restart`, the server
+    /// restarts right away.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the world does not exist, other work is in progress, the change cannot
+    /// be saved, or the restart is refused.
     fn select_world(self: &Arc<Self>, name: &str, restart: bool) -> Result<()> {
         ensure!(worlds::exists(name)? || self.state().snapshot.worlds.iter().any(|world| world.name == name), "there is no such world");
         {
@@ -207,11 +260,15 @@ impl Service {
         if !restart {
             return Ok(());
         }
-        super::monitor::refresh(self); // the risk is about the new world now
+        super::monitor::refresh(self); // `begin_restart` reads the risk from the snapshot, which still describes the old world
         self.begin_restart(false)
     }
 
-    /// Makes sure nothing is using a world. Returns whether it's the active one.
+    /// Checks that a world exists and is not in use, and returns whether it is the active one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the running server uses the world, or the world does not exist.
     fn ensure_unused(&self, name: &str) -> Result<bool> {
         let active = self.active_world()? == name;
         ensure!(!(active && session::is_running()), "stop the server first, it's using this world");
@@ -219,6 +276,12 @@ impl Service {
         Ok(active)
     }
 
+    /// Renames a world, along with everything that refers to it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the world is in use, the new name is not allowed or taken, other work is
+    /// in progress, or a file cannot be renamed.
     fn rename_world(&self, from: &str, to: &str) -> Result<()> {
         let _job = self.claim("Renaming a world", Needs::Both)?;
         let active = self.ensure_unused(from)?;
@@ -234,6 +297,12 @@ impl Service {
         self.change_pending_world(from, Some(to))
     }
 
+    /// Deletes a world and what is recorded about it. Its backups are kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the world is in use or does not exist, other work is in progress, or a
+    /// file cannot be removed.
     fn delete_world(&self, name: &str) -> Result<()> {
         let _job = self.claim("Deleting a world", Needs::Both)?;
         let active = self.ensure_unused(name)?;
@@ -244,7 +313,12 @@ impl Service {
         Ok(())
     }
 
-    /// Keeps a switch that's waiting for a restart from pointing to a world that's gone.
+    /// Updates a pending switch to the world `from`, after that world was renamed to `to` or
+    /// deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pending changes cannot be saved.
     fn change_pending_world(&self, from: &str, to: Option<&str>) -> Result<()> {
         Self::change_pending(|pending| {
             if pending.get("level-name").is_some_and(|name| name == from) {
@@ -257,6 +331,12 @@ impl Service {
         })
     }
 
+    /// Changes an option in `server.properties` after checking that the value fits it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the option is unknown or hidden, the value does not fit, or the change
+    /// cannot be saved.
     fn set_property(&self, key: &str, value: String) -> Result<()> {
         let known = self.state().snapshot.properties.iter().find(|(name, _)| name == key).map(|(_, value)| value.clone());
         let current = known.filter(|_| !HIDDEN_PROPERTIES.contains(&key)).context("this version has no such setting")?;
@@ -264,7 +344,7 @@ impl Service {
         if let Some(choices) = properties::choices(key) {
             ensure!(choices.contains(&value.as_str()), "that isn't one of the choices");
         } else if properties::is_text(key) {
-            // anything goes
+            // every text is valid
         } else if matches!(current.as_str(), "true" | "false") {
             ensure!(matches!(value.as_str(), "true" | "false"), "this setting is either on or off");
         } else if current.parse::<i64>().is_ok() {

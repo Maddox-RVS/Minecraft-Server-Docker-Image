@@ -1,6 +1,7 @@
-//! The whitelist, operators and bans. While the server runs they're changed through its console,
-//! and while it's stopped by editing the same files it reads. Those are JSON since 1.7.6 and plain
-//! text before that.
+//! The whitelist, the operators and the bans.
+//!
+//! A running server changes these lists through console commands. While the server is stopped,
+//! [`set`] edits its files, which are JSON since 1.7.6 and plain text before that.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,25 +15,37 @@ use serde_json::{Value, json};
 use super::write_file;
 use crate::provisioner::http;
 
+/// A list that players can be on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum List {
+    /// Players who can join while the whitelist is on.
     Whitelist,
+    /// Players who can use operator commands.
     Operators,
+    /// Players who cannot join.
     Bans,
 }
 
+/// A player and the lists they are on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Player {
+    /// The player's name.
     pub name: String,
+    /// Whether the player is on the server.
     pub online: bool,
+    /// Whether the player is on the whitelist.
     pub whitelisted: bool,
+    /// Whether the player is an operator.
     pub operator: bool,
+    /// Whether the player is banned.
     pub banned: bool,
 }
 
 impl List {
+    /// Every list.
     const ALL: [List; 3] = [List::Whitelist, List::Operators, List::Bans];
 
+    /// Returns the name of the list's JSON file.
     fn json_name(self) -> &'static str {
         match self {
             List::Whitelist => "whitelist.json",
@@ -41,6 +54,7 @@ impl List {
         }
     }
 
+    /// Returns the name of the list's text file, for versions before 1.7.6.
     fn text_name(self) -> &'static str {
         match self {
             List::Whitelist => "white-list.txt",
@@ -49,7 +63,7 @@ impl List {
         }
     }
 
-    /// The console command that puts a player on or off this list.
+    /// Returns the console command that puts a player on this list or takes them off it.
     pub fn command(self, name: &str, listed: bool) -> String {
         let command = match (self, listed) {
             (List::Whitelist, true) => "whitelist add",
@@ -63,15 +77,18 @@ impl List {
     }
 }
 
+/// Returns whether a name follows the rules for Minecraft account names.
 pub fn is_valid_name(name: &str) -> bool {
     (1..=16).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// Everyone who is online, on a list, or has played before, with those online first.
+/// Returns everyone who is online, on a list, or known to the server from before.
+///
+/// Players who are online come first, and names are sorted within each group.
 pub fn read(server_dir: &Path, released: &str, online: &[String]) -> Vec<Player> {
     let mut players: BTreeMap<String, Player> = BTreeMap::new();
     let mut entry = |name: &str, change: &dyn Fn(&mut Player)| {
-        // Old versions store names in lowercase, prefer the real spelling if it's known
+        // Old versions store names in lowercase, so a spelling with uppercase letters is the real one
         let player = players.entry(name.to_lowercase()).or_default();
         if player.name.is_empty() || name.chars().any(char::is_uppercase) {
             player.name = name.into();
@@ -96,7 +113,15 @@ pub fn read(server_dir: &Path, released: &str, online: &[String]) -> Vec<Player>
     players
 }
 
-/// Puts a player on or off a list while the server is stopped.
+/// Puts a player on a list or takes them off it by editing the list's file.
+///
+/// New entries get the account's ID from Mojang if `online_mode` is set, and an ID made from the
+/// name otherwise.
+///
+/// # Errors
+///
+/// Returns an error if a list file is damaged or cannot be written, or the account cannot be looked
+/// up.
 pub fn set(server_dir: &Path, released: &str, list: List, name: &str, listed: bool, online_mode: bool) -> Result<()> {
     if uses_text(released) {
         let path = server_dir.join(list.text_name());
@@ -131,6 +156,7 @@ pub fn set(server_dir: &Path, released: &str, list: List, name: &str, listed: bo
     write_file(&path, &serde_json::to_string_pretty(&entries)?)
 }
 
+/// Returns the names on a list, or nothing if its file is missing or damaged.
 fn names(server_dir: &Path, released: &str, list: List) -> Vec<String> {
     if uses_text(released) {
         let text = fs::read_to_string(server_dir.join(list.text_name())).unwrap_or_default();
@@ -141,21 +167,29 @@ fn names(server_dir: &Path, released: &str, list: List) -> Vec<String> {
     }
 }
 
-/// 1.7.6 brought account IDs, and the new files with them.
+/// Returns whether a version with this release date keeps its lists in text files.
 fn uses_text(released: &str) -> bool {
     released < "2014-04-01"
 }
 
-/// Bans have more columns after the name: `name|date|source|expires|reason`.
+/// Returns the player name at the start of a line in a text file, or `None` for comments.
+///
+/// A line in the list of bans continues with `|date|source|expires|reason`.
 fn text_name(line: &str) -> Option<&str> {
     let name = line.split(['|', ' ']).next()?.trim();
     (!name.is_empty() && !name.starts_with('#')).then_some(name)
 }
 
+/// Returns the valid player name in an entry of a JSON list.
 fn entry_name(entry: &Value) -> Option<&str> {
     entry["name"].as_str().filter(|name| is_valid_name(name))
 }
 
+/// Reads a JSON list. A missing or empty file counts as an empty list.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or is not a JSON list.
 fn read_json(path: &Path) -> Result<Vec<Value>> {
     match fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(vec![]),
@@ -166,6 +200,11 @@ fn read_json(path: &Path) -> Result<Vec<Value>> {
 }
 
 /// Asks Mojang for an account's ID and the exact spelling of its name.
+///
+/// # Errors
+///
+/// Returns an error if Mojang cannot be reached, sends an unexpected reply, or knows no account
+/// with this name.
 pub fn look_up(name: &str) -> Result<(String, String)> {
     let url = format!("https://api.mojang.com/users/profiles/minecraft/{name}");
     let response = http::client()?.get(url).send().context("could not reach Mojang to look up the player")?;
@@ -178,7 +217,7 @@ pub fn look_up(name: &str) -> Result<(String, String)> {
     Ok((dashed(id), name.into()))
 }
 
-/// Servers that don't check accounts make up an ID from the name.
+/// Returns the ID that a server without account checks gives to a player name.
 fn offline_uuid(name: &str) -> String {
     let mut bytes: [u8; 16] = Md5::digest(format!("OfflinePlayer:{name}")).into();
     bytes[6] = bytes[6] & 0x0f | 0x30;
@@ -186,11 +225,18 @@ fn offline_uuid(name: &str) -> String {
     dashed(&bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
 }
 
+/// Inserts the dashes into an ID of 32 hexadecimal digits.
+///
+/// # Panics
+///
+/// Panics if the ID is shorter than 20 characters.
 fn dashed(id: &str) -> String {
     format!("{}-{}-{}-{}-{}", &id[..8], &id[8..12], &id[12..16], &id[16..20], &id[20..])
 }
 
-/// Notices players coming and going in a log line, whichever version wrote it.
+/// Finds a player joining or leaving in a log line.
+///
+/// Returns the player's name and whether they are online now.
 pub fn presence(line: &str) -> Option<(&str, bool)> {
     let (_, message) = line.split_once("INFO]: ").or_else(|| line.split_once("[INFO] "))?;
     if let Some((name, rest)) = message.split_once("[/")

@@ -1,4 +1,6 @@
-//! Measures the machine the server runs on. A container sees the whole machine's processor and memory.
+//! Measurements of the machine that the server runs on.
+//!
+//! The files in `/proc` describe the whole machine, also inside a container.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -6,43 +8,61 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-/// One sample every two seconds, for five minutes.
+/// The number of values in a history. With a sample every two seconds, this is five minutes.
 pub const HISTORY: usize = 150;
 
+/// The measurements of the machine and the Minecraft server.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Stats {
-    /// Processor use in percent, oldest first.
+    /// The history of processor use in percent, oldest first.
     pub cpu: VecDeque<f32>,
-    /// Memory in use on the whole machine, in bytes.
+    /// The history of the memory in use on the whole machine, in bytes.
     pub memory: VecDeque<u64>,
-    /// Memory the Minecraft server uses, in bytes.
+    /// The history of the memory that the Minecraft server uses, in bytes.
     pub server_memory: VecDeque<u64>,
+    /// The memory of the whole machine, in bytes.
     pub memory_total: u64,
+    /// The current use of each core in percent.
     pub cores: Vec<f32>,
+    /// The processor's temperature in degrees Celsius, if a sensor is found.
     pub temperature: Option<f32>,
-    /// Bytes per second.
+    /// The network traffic received, in bytes per second.
     pub download: f64,
+    /// The network traffic sent, in bytes per second.
     pub upload: f64,
+    /// The size of the disk that holds the server folder, in bytes.
     pub disk_total: u64,
+    /// The free space on that disk, in bytes.
     pub disk_free: u64,
+    /// The size of all worlds, in bytes.
     pub worlds_size: u64,
+    /// The size of all backups, in bytes.
     pub backups_size: u64,
+    /// The name of the processor.
     pub processor: String,
+    /// The kernel version and processor architecture.
     pub system: String,
+    /// How long the machine has been running, in seconds.
     pub machine_uptime: u64,
-    /// How long the average tick takes in milliseconds, for versions that report it.
+    /// The average duration of a game tick in milliseconds, if the version reports it.
     pub tick_time: Option<f32>,
+    /// The number of game ticks per second, at most 20.
     pub ticks_per_second: Option<f32>,
 }
 
+/// Takes measurements that depend on the previous one.
 #[derive(Default)]
 pub struct Sampler {
+    /// The busy and total time of the processor and each core at the last measurement.
     cores: Vec<(u64, u64)>,
+    /// The time of the last measurement, with the bytes received and sent until then.
     traffic: Option<(Instant, u64, u64)>,
 }
 
 impl Sampler {
-    /// Adds a measurement. The first one after starting has nothing to compare to yet.
+    /// Updates the measurements. `server` is the process ID of the Minecraft server.
+    ///
+    /// Processor use and network traffic need two samples, so the first call leaves them unchanged.
     pub fn sample(&mut self, stats: &mut Stats, server: Option<u32>) {
         let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
 
@@ -80,6 +100,7 @@ impl Sampler {
     }
 }
 
+/// Adds a value to a history, and drops the oldest one beyond [`HISTORY`].
 fn push<T>(history: &mut VecDeque<T>, value: T) {
     history.push_back(value);
     if history.len() > HISTORY {
@@ -92,7 +113,7 @@ fn parse_cores(stat: &str) -> Vec<(u64, u64)> {
     stat.lines()
         .take_while(|line| line.starts_with("cpu"))
         .map(|line| {
-            // The last two columns, time spent on guests, are already part of the first two
+            // The last two columns, the time spent on guests, are already part of the first two
             let times: Vec<u64> = line.split_whitespace().skip(1).take(8).filter_map(|time| time.parse().ok()).collect();
             let total: u64 = times.iter().sum();
             let idle: u64 = times.iter().skip(3).take(2).sum();
@@ -101,15 +122,18 @@ fn parse_cores(stat: &str) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// Returns the share of busy time between two measurements, in percent.
 fn usage(new: (u64, u64), old: (u64, u64)) -> f32 {
     let (busy, total) = (new.0.saturating_sub(old.0), new.1.saturating_sub(old.1));
     if total == 0 { 0.0 } else { (busy as f32 / total as f32 * 100.0).min(100.0) }
 }
 
+/// Returns the number after a key at the start of a line.
 fn field(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|line| line.strip_prefix(key))?.split_whitespace().next()?.parse().ok()
 }
 
+/// Returns the bytes received and sent over every interface except the loopback one.
 fn parse_traffic(text: &str) -> (u64, u64) {
     let interfaces = text.lines().filter_map(|line| line.split_once(':')).filter(|(name, _)| name.trim() != "lo");
     interfaces.fold((0, 0), |(received, sent), (_, numbers)| {
@@ -118,7 +142,7 @@ fn parse_traffic(text: &str) -> (u64, u64) {
     })
 }
 
-/// Looks for the processor's own sensor: a thermal zone on a Raspberry Pi, a hwmon chip on a PC.
+/// Returns the processor's temperature from the first matching thermal zone or hwmon chip.
 fn temperature() -> Option<f32> {
     let named = |root: &str, name_file: &str, names: &[&str]| {
         fs::read_dir(root).ok()?.flatten().map(|entry| entry.path()).find(|path| {
@@ -134,6 +158,7 @@ fn temperature() -> Option<f32> {
     Some(degrees / 1000.0).filter(|degrees| (1.0..150.0).contains(degrees))
 }
 
+/// Returns the processor's name, or the board's name if the processor has none.
 fn processor_name() -> String {
     let info = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let value = |key: &str| {

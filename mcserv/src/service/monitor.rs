@@ -1,4 +1,4 @@
-//! Keeps an eye on the server: its log, whether it crashed, and what's due.
+//! The threads that watch the server and update the snapshot.
 
 use std::fs;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,10 +17,14 @@ use crate::server::{backups_dir, ping, players, properties, server_dir, session,
 use crate::stats::Sampler;
 use crate::worlds::{self, archive, backups};
 
+/// The period in which crashes count toward giving up.
 const CRASH_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// The number of crashes after which the server stays off.
 const MAX_CRASHES: usize = 3;
+/// The minimum time between two questions about the game speed.
 const SPEED_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Starts the threads that watch the server, the machine and the timers.
 pub fn spawn(service: &Arc<Service>) {
     let every = |interval: Duration, work: fn(&Arc<Service>)| {
         let service = service.clone();
@@ -53,7 +57,7 @@ pub fn spawn(service: &Arc<Service>) {
             }
             let mut state = sampled.state();
             let current = &state.snapshot.stats;
-            // These come from other threads
+            // Other threads can have updated these since the copy was made
             stats.worlds_size = current.worlds_size;
             stats.backups_size = current.backups_size;
             stats.tick_time = current.tick_time;
@@ -64,7 +68,7 @@ pub fn spawn(service: &Arc<Service>) {
         }
     });
 
-    // The first start needs a config, and release dates tell versions apart
+    // This creates the config on the first start, and loads the release dates of all versions
     let fetched = service.clone();
     thread::spawn(move || {
         loop {
@@ -85,7 +89,7 @@ pub fn spawn(service: &Arc<Service>) {
 
 // ---- The log ----
 
-/// Shows what the last run ended with, so there's something to look at after a crash.
+/// Loads the log of the previous run into the console output.
 pub fn load_last_log(service: &Service) {
     let Ok(dir) = server_dir() else { return };
     let Some(jar) = jarinstaller::installed_jar(&dir) else { return };
@@ -94,6 +98,7 @@ pub fn load_last_log(service: &Service) {
     follower.new_lines().into_iter().for_each(|line| log.push(line));
 }
 
+/// Reads new log lines and adds them to the console output.
 fn read_log(service: &Arc<Service>) {
     let lines = service.state().follower.as_mut().map(LogFollower::new_lines).unwrap_or_default();
     for line in lines {
@@ -109,7 +114,7 @@ fn read_log(service: &Arc<Service>) {
     }
 }
 
-/// Learns from a line what the server is doing. Returns whether to keep it out of the console.
+/// Updates the state from a log line, and returns whether to hide the line from the console.
 fn handle_line(state: &mut State, line: &str) -> bool {
     let message = line.split_once("INFO]: ").or_else(|| line.split_once("[INFO] ")).map(|(_, message)| message);
     if let Some(message) = message {
@@ -142,17 +147,21 @@ fn handle_line(state: &mut State, line: &str) -> bool {
             Speed::Other => {}
         }
     }
-    // Only answers to our own question are hidden, not to one typed in the console
+    // Answers to a command that a user typed stay visible
     speed.is_some() && state.speed_asked.is_some_and(|asked| asked.elapsed() < Duration::from_secs(3))
 }
 
+/// An answer about the game speed.
 enum Speed {
+    /// The number of ticks per second.
     Ticks(f32),
+    /// The average time of a tick, in milliseconds.
     TickTime(f32),
+    /// A part of an answer without a usable value.
     Other,
 }
 
-/// Reads the answers to `tps` on Paper and `tick query` on newer versions.
+/// Reads a line of the answer to `tps` on Paper or `tick query` on other servers.
 fn parse_speed(message: &str) -> Option<Speed> {
     let message = message.strip_prefix("System chat: ").unwrap_or(message);
     let number = |text: &str| {
@@ -172,6 +181,7 @@ fn parse_speed(message: &str) -> Option<Speed> {
         .then_some(Speed::Other)
 }
 
+/// Asks the server for its game speed while a TUI shows it, if the version supports that.
 fn ask_for_speed(service: &Arc<Service>) {
     let Some(jar) = server_dir().ok().and_then(|dir| jarinstaller::installed_jar(&dir)) else { return };
     let command = match jar.jar_type {
@@ -194,6 +204,7 @@ fn ask_for_speed(service: &Arc<Service>) {
 
 // ---- The server ----
 
+/// Updates the player count.
 fn ping_server(service: &Service) {
     let port = 25565;
     let players = session::is_running().then(|| ping::players("127.0.0.1", port, &service.installed_released()).ok());
@@ -204,7 +215,7 @@ fn ping_server(service: &Service) {
     }
 }
 
-/// Notices when the server ends without anyone here having asked it to.
+/// Handles a server that ended by itself, and starts it again when a restart is due.
 fn watch_server(service: &Arc<Service>) {
     if session::is_running() {
         return;
@@ -212,7 +223,7 @@ fn watch_server(service: &Arc<Service>) {
     {
         let state = service.state();
         if state.main_job.is_some() || service.is_stopping() {
-            return; // whoever is starting or stopping it deals with it
+            return; // the job that starts or stops the server handles its end
         }
         if !state.was_running {
             let due = state.restart_at.is_some_and(|at| Instant::now() >= at);
@@ -224,10 +235,10 @@ fn watch_server(service: &Arc<Service>) {
             return;
         }
     }
-    // Holds off a new start until this one is dealt with
+    // Blocks a new start until this end is handled
     let Ok(_job) = service.claim("Checking why the server stopped", Needs::Main) else { return };
     session::wait_for_exit();
-    thread::sleep(Duration::from_millis(500)); // for its last words
+    thread::sleep(Duration::from_millis(500)); // time to read its last lines
     let (run_start, hung) = {
         let state = service.state();
         (state.run_start, state.hung)
@@ -242,16 +253,20 @@ fn watch_server(service: &Arc<Service>) {
     service.record_crash(&service.stop_reason());
 }
 
+/// Returns whether a server that ended has crashed, judging by its exit code and last output.
 fn crashed(exit_code: Option<i32>, log: &[String]) -> bool {
     let signs = ["Encountered an unexpected exception", "This crash report has been saved to", "Failed to start the minecraft server"];
     exit_code != Some(0) || log.iter().rev().take(300).any(|line| signs.iter().any(|sign| line.contains(sign)))
 }
 
 impl Service {
-    /// Starts the server again after a crash, unless it keeps happening.
+    /// Records a crash and plans a restart.
+    ///
+    /// After [`MAX_CRASHES`] crashes within [`CRASH_WINDOW`] the server stays off instead. Nothing
+    /// happens if the server is not wanted.
     pub fn record_crash(&self, reason: &str) {
         if self.is_stopping() || !self.is_wanted() {
-            return; // cancelled or stopped in the meantime
+            return; // it was cancelled or stopped in the meantime
         }
         let (count, gave_up) = {
             let mut state = self.state();
@@ -277,15 +292,21 @@ impl Service {
 
 // ---- Backups ----
 
+/// Returns the seconds until the next automatic backup, or `None` if the timer is off.
+///
+/// `every` is the time between backups in minutes.
 fn next_backup(every: u64) -> Option<i64> {
     let last = fs::read_to_string(state_dir().ok()?.join("last-backup")).ok();
     let last: i64 = last.and_then(|text| text.trim().parse().ok()).unwrap_or(0);
     let now = jiff::Timestamp::now().as_second();
-    // A clock that was set back shouldn't hold up backups
+    // A time in the future comes from a clock that was set back
     let last = if last > now { 0 } else { last };
     (every > 0).then(|| (last + every as i64 * 60 - now).max(0))
 }
 
+/// Starts an automatic backup when it is due and nothing else is in progress.
+///
+/// An unchanged world is skipped.
 fn back_up_if_due(service: &Arc<Service>) {
     let every = service.state().config.as_ref().map_or(0, |config| config.backups.every);
     if next_backup(every) != Some(0) || service.is_stopping() {
@@ -305,12 +326,13 @@ fn back_up_if_due(service: &Arc<Service>) {
             service.note_backup_time().ok();
         }
     } else {
-        service.note_backup_time().ok(); // nothing new to save
+        service.note_backup_time().ok(); // there is nothing new to save
     }
 }
 
 // ---- The snapshot ----
 
+/// Updates the total sizes of the worlds and the backups.
 fn measure_sizes(service: &Arc<Service>) {
     let size = |dir: anyhow::Result<std::path::PathBuf>| dir.map_or(0, |dir| archive::folder_size(&dir));
     let (worlds, backups) = (size(worlds_dir()), size(backups_dir()));
@@ -319,7 +341,7 @@ fn measure_sizes(service: &Arc<Service>) {
     state.snapshot.stats.backups_size = backups;
 }
 
-/// Gathers everything the TUI shows that can change on its own.
+/// Updates the snapshot from the server's files, its process and the state.
 pub fn refresh(service: &Service) {
     static REFRESHING: Mutex<()> = Mutex::new(());
     let _refreshing = REFRESHING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -350,7 +372,7 @@ pub fn refresh(service: &Service) {
         list.iter().filter(|(key, _)| !HIDDEN_PROPERTIES.contains(&key.as_str())).cloned().collect()
     };
     let mut settings = shown(&merged);
-    // Until the server has written its own list, this file only holds the few options set here
+    // Until the server has written its own list, the file only has the options set by mcserv
     if written.len() < 15 {
         for (key, value) in FIRST_PROPERTIES {
             if properties::get(&settings, key).is_none() {
@@ -360,7 +382,7 @@ pub fn refresh(service: &Service) {
     }
     let whitelist = properties::get(if running { &written } else { &merged }, "white-list").map(|value| value == "true");
     let active = service.active_world().unwrap_or_else(|_| worlds::DEFAULT_WORLD.into());
-    // The world that's used next is what matters for the warning
+    // The risk applies to the world that the next start opens
     let next_world = properties::get(&merged, "level-name").filter(|name| !name.is_empty()).unwrap_or(&active).to_string();
     let risk = server.as_ref().and_then(|server| {
         service.world_change(&next_world, &server.version, &released, server.jar_type)?.risk

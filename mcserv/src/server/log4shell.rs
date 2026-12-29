@@ -1,6 +1,8 @@
-//! Vanilla servers from 1.7 to 1.18 have the Log4Shell hole (CVE-2021-44228), where a chat message
-//! can run code on the server. These are the fixes Mojang published for each version:
-//! https://help.minecraft.net/hc/en-us/articles/4416199399693
+//! Protection against CVE-2021-44228, a vulnerability in Log4j.
+//!
+//! It affects the servers of 1.7 to 1.18, where a chat message can run code on the server. The
+//! configuration files are the ones that Mojang published at
+//! <https://help.minecraft.net/hc/en-us/articles/4416199399693>.
 
 use std::fs;
 use std::path::Path;
@@ -9,12 +11,21 @@ use anyhow::Result;
 
 use crate::provisioner::cfgmaker::JarType;
 
+/// The name of the Log4j configuration file in the server folder.
 const CONFIG_NAME: &str = ".mcserv-log4j2.xml";
+/// The configuration for 1.7 to 1.11.
 const CONFIG_1_7: &str = include_str!("log4j/log4j2_17-111.xml");
+/// The configuration for 1.12 to 1.16.
 const CONFIG_1_12: &str = include_str!("log4j/log4j2_112-116.xml");
 
-/// Returns the Java options that make this version safe, or nothing if it isn't affected.
-/// Paper and Fabric ship their own fix, and need their own Log4j config to stay in place.
+/// Returns the Java options that protect a version, or an empty string if it is not affected.
+///
+/// For Vanilla, this also writes the configuration file that the options refer to. Paper and Fabric
+/// keep the Log4j configuration they ship with.
+///
+/// # Errors
+///
+/// Returns an error if the configuration file cannot be written.
 pub fn protect(server_dir: &Path, jar_type: JarType, released: &str) -> Result<String> {
     if released >= "2021-12-10" {
         return Ok(String::new()); // fixed in 1.18.1
@@ -27,9 +38,10 @@ pub fn protect(server_dir: &Path, jar_type: JarType, released: &str) -> Result<S
     Ok(options)
 }
 
+/// Returns the Log4j configuration for a release date, or `None` if that version needs none.
 fn config(released: &str) -> Option<&'static str> {
     match released {
-        _ if released < "2013-09-01" => None, // didn't use Log4j yet
+        _ if released < "2013-09-01" => None, // these versions do not use Log4j
         _ if released < "2017-04-12" => Some(CONFIG_1_7),
         _ if released < "2021-06-08" => Some(CONFIG_1_12),
         _ => None, // from 1.17 on the option alone is enough

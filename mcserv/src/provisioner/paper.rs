@@ -1,4 +1,6 @@
-//! Paper's downloads service, see https://docs.papermc.io/misc/downloads-service
+//! Versions and downloads from Paper's downloads service.
+//!
+//! See <https://docs.papermc.io/misc/downloads-service>.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -7,11 +9,18 @@ use super::Version;
 use super::http;
 use super::jarfinder::{Checksum, JarDownload, JarVersion};
 
+/// The address that requests about one version start with.
 const REST: &str = "https://fill.papermc.io/v3/projects/paper";
+/// The address that answers [`QUERY`].
 const GRAPHQL: &str = "https://fill.papermc.io/graphql";
-/// One request for every version and its newest builds.
+/// The GraphQL query for every version and the channels of its newest builds.
 const QUERY: &str = r#"{ project(key: "paper") { versions(first: 100) { nodes { key builds(last: 20) { nodes { number channel } } } } } }"#;
 
+/// Lists the versions that Paper offers, newest first.
+///
+/// # Errors
+///
+/// Returns an error if the service cannot be reached or its reply is not understood.
 pub fn versions(mojang: &[JarVersion]) -> Result<Vec<Version>> {
     let reply: Value = http::client()?
         .post(GRAPHQL)
@@ -22,6 +31,13 @@ pub fn versions(mojang: &[JarVersion]) -> Result<Vec<Version>> {
     parse_versions(&reply, mojang)
 }
 
+/// Reads the reply to [`QUERY`].
+///
+/// A version is a preview if it is a release candidate or has no stable build.
+///
+/// # Errors
+///
+/// Returns an error if the reply has an unexpected format or lists no versions.
 fn parse_versions(reply: &Value, mojang: &[JarVersion]) -> Result<Vec<Version>> {
     let nodes = reply["data"]["project"]["versions"]["nodes"].as_array().context("unexpected reply")?;
     let mut versions: Vec<Version> = nodes
@@ -52,20 +68,28 @@ fn parse_versions(reply: &Value, mojang: &[JarVersion]) -> Result<Vec<Version>> 
     Ok(versions)
 }
 
+/// Returns whether a release channel is meant for general use.
 fn is_stable(channel: &str) -> bool {
     matches!(channel, "STABLE" | "RECOMMENDED")
 }
 
-/// Paper only knows when its own builds were made, so ask Mojang's list when the version came out.
+/// Returns the release date of a version according to Mojang's list.
+///
+/// A release candidate that Mojang does not list gets the date of its release. Other unknown
+/// versions get a date that sorts after every real one.
 pub fn released(id: &str, mojang: &[JarVersion]) -> String {
     let find = |id: &str| mojang.iter().find(|version| version.version_id == id).map(|version| version.released.clone());
     find(id)
         .or_else(|| find(id.split('-').next()?))
-        // Newer than everything Mojang lists
+        // Sorts after every real date
         .unwrap_or_else(|| "9999".into())
 }
 
-/// The newest stable build, or the newest of any kind when there are no stable ones yet.
+/// Finds the newest stable build of a version, or its newest build if none is stable.
+///
+/// # Errors
+///
+/// Returns an error if Paper cannot be reached, or has no such version or no build of it.
 pub fn download(version: &str) -> Result<JarDownload> {
     let details = http::get_json(&format!("{REST}/versions/{version}"))
         .with_context(|| format!("Paper has no version {version}"))?;
@@ -74,6 +98,11 @@ pub fn download(version: &str) -> Result<JarDownload> {
     parse_download(&details, &builds).with_context(|| format!("Paper has no download for {version}"))
 }
 
+/// Picks the build for [`download`] from the details of a version and its list of builds.
+///
+/// # Errors
+///
+/// Returns an error if there are no builds, or the chosen one lacks an address or checksum.
 fn parse_download(details: &Value, builds: &Value) -> Result<JarDownload> {
     let builds = builds.as_array().context("unexpected reply")?;
     let newest = |stable: bool| {

@@ -1,3 +1,5 @@
+//! The terminal interface shown to every SSH login.
+
 mod app;
 mod draw;
 mod popup;
@@ -17,6 +19,12 @@ use ratatui::crossterm::execute;
 
 use app::App;
 
+/// Runs the TUI until the user disconnects.
+///
+/// # Errors
+///
+/// Returns an error if standard input or output is not a terminal, or the terminal cannot be read
+/// or drawn to.
 pub fn run() -> Result<()> {
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("the server manager needs a terminal, connect with plain \"ssh\" and no command");
@@ -36,6 +44,11 @@ pub fn run() -> Result<()> {
     result
 }
 
+/// Draws the screen and handles input until the user quits.
+///
+/// # Errors
+///
+/// Returns an error if the terminal cannot be read or drawn to.
 fn main_loop(terminal: &mut DefaultTerminal) -> Result<()> {
     let mut app = App::new();
     app.connect();
@@ -43,7 +56,7 @@ fn main_loop(terminal: &mut DefaultTerminal) -> Result<()> {
         app.receive_messages();
         terminal.draw(|frame| draw::draw(&mut app, frame))?;
 
-        // Everything already waiting is handled before drawing again, so fast input never lags
+        // Handles all waiting input before the next frame, so fast input does not lag
         let mut timeout = Duration::from_millis(if app.is_animating() { 80 } else { 200 });
         while event::poll(timeout)? {
             match event::read()? {

@@ -1,5 +1,7 @@
-//! Runs in the background for as long as the container does. It owns the Minecraft server, does
-//! everything the TUI asks for, and takes care of backups, crashes and shutdowns by itself.
+//! The background service, which runs as long as the container.
+//!
+//! It owns the Minecraft server, carries out the commands of the TUI, and handles automatic
+//! backups, crashes and shutdowns.
 
 mod commands;
 mod jobs;
@@ -27,69 +29,109 @@ use crate::server::log::{LogBuffer, LogFollower};
 use crate::server::{backups_dir, server_dir, session, socket_path, staging_dir, state_dir, worlds_dir, write_file};
 use crate::worlds::{archive, backups, import};
 
+/// The number of activity entries that are kept.
 const KEPT_ACTIVITY: usize = 200;
-/// The container is given three minutes to stop, see docker-compose.yaml.
+/// How long the server can take to stop when the container stops.
+///
+/// This stays below the grace period of three minutes in `docker-compose.yaml`.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(165);
+/// How long a version list is used before it is requested again.
 const VERSIONS_MAX_AGE: Duration = Duration::from_secs(600);
 
+/// The background service that owns the Minecraft server and all work on it.
 pub struct Service {
+    /// Everything that changes while the service runs.
     state: Mutex<State>,
+    /// The server's console output.
     log: Mutex<LogBuffer>,
+    /// The version lists that were downloaded.
     versions: Mutex<VersionCache>,
+    /// Whether the container is stopping.
     stopping: AtomicBool,
 }
 
+/// Downloaded version lists.
 #[derive(Default)]
 struct VersionCache {
+    /// Every version in Mojang's list.
     mojang: Vec<JarVersion>,
+    /// The versions of each jar type, with the time they were downloaded.
     lists: HashMap<JarType, (Instant, Vec<Version>)>,
 }
 
+/// The changing state of the service.
 #[derive(Default)]
 struct State {
+    /// The settings, or `None` until they are created.
     config: Option<Config>,
+    /// Why the settings file could not be read.
     config_error: Option<String>,
+    /// The job that the server has to wait for.
     main_job: Option<Job>,
+    /// The job that can go on beside the server.
     side_job: Option<Job>,
-    /// Asks the start that's going on to give up.
+    /// Whether the start in progress has to stop.
     cancel_start: bool,
+    /// The most recent events, oldest first.
     activity: VecDeque<Activity>,
+    /// The number of the next activity entry.
     next_activity: u64,
 
+    /// Reads the log of the current run.
     follower: Option<LogFollower>,
+    /// Whether the server was running when it was last checked.
     was_running: bool,
+    /// Whether the server reported that it is ready.
     ready: bool,
+    /// Whether the server reported that it is stopping.
     quitting: bool,
+    /// The names of the players online.
     online: Vec<String>,
+    /// The times of recent crashes, oldest first.
     crashes: VecDeque<Instant>,
+    /// The message about the last crash.
     crash: Option<String>,
+    /// When to start the server again after a crash.
     restart_at: Option<Instant>,
-    /// Something other than the version changed since the server was started.
+    /// Whether something other than the version changed since the server was started.
     changed: bool,
-    /// How often the container had run out of memory when the server was started.
+    /// The result of `memory_kills` when the server was started.
     memory_kills: u64,
-    /// Where the output of the current run begins in the log.
+    /// The number of the first log line of the current run.
     run_start: u64,
-    /// Paper noticed that it hangs, and shuts itself down in an orderly way.
+    /// Whether Paper's watchdog reported that the server hangs.
     hung: bool,
 
+    /// The upload that passed the last check.
     checked: Option<Checked>,
+    /// The outcome of the last check.
     review: Option<Review>,
+    /// The last known state of each upload, by name.
     uploads: HashMap<String, transfer::Seen>,
+    /// When to empty the download folder.
     downloads_clear_at: Option<Instant>,
 
+    /// Until when the game speed is measured.
     speed_wanted_until: Option<Instant>,
+    /// When the server was last asked for its game speed.
     speed_asked: Option<Instant>,
-    /// The parts of the snapshot that are measured once a second.
+    /// The values that are measured once a second.
     snapshot: Snapshot,
 }
 
-/// An upload that's ready to import.
+/// An upload that passed its check and can be imported.
 enum Checked {
+    /// A world with its unpacked files, and the path of the upload.
     World(import::Checked, PathBuf),
+    /// The path of an uploaded plugin or mod.
     Addon(PathBuf),
 }
 
+/// Runs the service until the container stops.
+///
+/// # Errors
+///
+/// Returns an error if a folder, the socket or a signal handler cannot be set up.
 pub fn run() -> Result<()> {
     let signals = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
@@ -131,6 +173,7 @@ pub fn run() -> Result<()> {
 }
 
 impl Service {
+    /// Creates a service without any state.
     fn new() -> Self {
         Self {
             state: Mutex::default(),
@@ -140,19 +183,24 @@ impl Service {
         }
     }
 
-    /// A panic in one job shouldn't take everything else down with it.
+    /// Locks the state.
+    ///
+    /// A panic in another thread that held the lock is ignored.
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Locks the console output.
     fn log(&self) -> MutexGuard<'_, LogBuffer> {
         self.log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Returns whether the container is stopping.
     fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Relaxed)
     }
 
+    /// Adds an entry to the activity list, and prints it unless it is a line of the server's log.
     fn say(&self, tone: Tone, text: impl Into<String>) {
         let text = text.into();
         if tone != Tone::Log {
@@ -167,6 +215,7 @@ impl Service {
         }
     }
 
+    /// Loads the settings file, or stores why that failed.
     fn load_config(&self) {
         match cfgmaker::load_config() {
             Ok(config) => self.state().config = config,
@@ -178,6 +227,11 @@ impl Service {
         }
     }
 
+    /// Changes the settings and saves them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the config is not available or cannot be saved.
     fn change_config(&self, change: impl FnOnce(&mut Config)) -> Result<()> {
         let mut state = self.state();
         let mut config = state.config.clone().context("the config isn't available yet")?;
@@ -187,7 +241,15 @@ impl Service {
         Ok(())
     }
 
-    /// Lists what a jar type offers, asking again once the answer gets old.
+    /// Returns the versions that a jar type offers.
+    ///
+    /// The answer is reused for [`VERSIONS_MAX_AGE`].
+    ///
+    /// If a new request fails, the previous answer is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails and there is no previous answer.
     fn versions(&self, jar_type: JarType) -> Result<Vec<Version>> {
         let cached = {
             let cache = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -206,17 +268,22 @@ impl Service {
             cache.lists.insert(jar_type, (Instant::now(), versions.clone()));
             Ok(versions)
         };
-        // An old list beats none
+        // An outdated list is still usable
         fetch().or_else(|error| cached.map(|(_, versions)| versions).ok_or(error))
     }
 
-    /// When a Minecraft version came out, if it's known.
+    /// Returns the release date of a Minecraft version, if it is known.
     fn released(&self, version: &str) -> Option<String> {
         let cache = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
         let found = cache.mojang.iter().find(|candidate| candidate.version_id == version);
         found.map(|version| version.released.clone())
     }
 
+    /// Answers the requests of one connection until it closes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or writing fails.
     fn serve(self: &Arc<Self>, stream: UnixStream) -> Result<()> {
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         let mut writer = stream.try_clone()?;
@@ -232,6 +299,7 @@ impl Service {
         Ok(())
     }
 
+    /// Answers one request.
     fn answer(self: &Arc<Self>, request: Request) -> Response {
         match request {
             Request::Snapshot { diagnostics } => {
@@ -252,7 +320,7 @@ impl Service {
             Request::Do(_) if self.is_stopping() => Response::Error("the container is stopping".into()),
             Request::Do(command) => {
                 let result = self.execute(command);
-                // So the next snapshot already shows the change
+                // The next snapshot has to show the change
                 monitor::refresh(self);
                 match result {
                     Ok(()) => Response::Done,
@@ -262,7 +330,7 @@ impl Service {
         }
     }
 
-    /// Starts Minecraft again if it was running when the container stopped.
+    /// Starts the server if it was running when the container stopped.
     fn resume(self: &Arc<Self>) {
         if self.is_wanted() {
             self.say(Tone::Info, "The server was running before, starting it again");
@@ -272,18 +340,19 @@ impl Service {
         }
     }
 
+    /// Cancels all work and stops the server. The server stays marked as wanted.
     fn shut_down(&self) {
         println!("Stopping");
         self.stopping.store(true, Ordering::Relaxed);
         archive::CANCELLED.store(true, Ordering::Relaxed);
         self.state().cancel_start = true;
-        // A start that's just about to launch gets to see that first
+        // A start that is about to launch the server can still notice the cancellation
         let waiting = Instant::now();
         while !session::is_running() && self.state().main_job.is_some() && waiting.elapsed() < Duration::from_secs(10) {
             thread::sleep(Duration::from_millis(50));
         }
         if session::is_running() {
-            // Still wanted, so it comes back together with the container
+            // The server stays marked as wanted, so it starts again with the container
             match session::stop(SHUTDOWN_TIMEOUT) {
                 Ok(()) => println!("Minecraft saved and stopped"),
                 Err(error) => println!("{error:#}"),
@@ -291,11 +360,16 @@ impl Service {
         }
     }
 
-    /// Whether the server should be running, which has to survive a reboot.
+    /// Returns whether the server should be running, which is recorded in a file.
     fn is_wanted(&self) -> bool {
         state_dir().is_ok_and(|dir| dir.join("wanted").exists())
     }
 
+    /// Records whether the server should be running.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the marker file cannot be written or removed.
     fn set_wanted(&self, wanted: bool) -> Result<()> {
         let path = state_dir()?.join("wanted");
         if wanted {
@@ -307,15 +381,21 @@ impl Service {
         }
     }
 
-    /// Changes made while the server runs. It would overwrite them in server.properties, so they're
-    /// kept apart until the next start.
+    /// Returns the options in `server.properties` that change with the next start.
+    ///
+    /// A running server overwrites that file, so these changes are stored separately.
     fn pending_properties() -> BTreeMap<String, String> {
         let read = || toml::from_str(&fs::read_to_string(state_dir().ok()?.join("pending.toml")).ok()?).ok();
         read().unwrap_or_default()
     }
 
-    /// Changes what's waiting for the next start. Everything that does goes through here, so
-    /// changes made at the same time can't undo each other.
+    /// Changes the options that wait for the next start.
+    ///
+    /// Calls run one after another, so simultaneous changes are all kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `change` fails or the result cannot be saved.
     fn change_pending<T>(change: impl FnOnce(&mut BTreeMap<String, String>) -> Result<T>) -> Result<T> {
         static CHANGING: Mutex<()> = Mutex::new(());
         let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -330,6 +410,7 @@ impl Service {
 }
 
 impl State {
+    /// Returns the server's state as derived from its process and log.
     fn phase(&self) -> Phase {
         match () {
             _ if !self.was_running => Phase::Stopped,
@@ -339,6 +420,7 @@ impl State {
         }
     }
 
+    /// Returns the last measured snapshot, updated with the current state.
     fn current_snapshot(&self) -> Snapshot {
         let seconds = |at: Option<Instant>| at.map(|at| at.saturating_duration_since(Instant::now()).as_secs());
         Snapshot {

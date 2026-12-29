@@ -1,4 +1,7 @@
-//! Building blocks drawn from "pixels": every terminal cell is two half-block pixels tall.
+//! The building blocks of the screen.
+//!
+//! Large shapes are drawn with half blocks, which divide every terminal cell into two pixels, one
+//! above the other.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -6,19 +9,27 @@ use ratatui::style::{Color, Modifier, Style};
 
 use super::theme::*;
 
-/// The three colors of a raised, block-like surface.
+/// The three colors of a raised surface.
 #[derive(Clone, Copy)]
 pub struct Surface {
+    /// The color of the surface itself.
     pub face: Color,
+    /// The color of the top and left edges.
     pub light: Color,
+    /// The color of the bottom and right edges.
     pub dark: Color,
 }
 
+/// The surface of a panel.
 pub const PANEL_SURFACE: Surface = Surface { face: PANEL, light: PANEL_LIGHT, dark: PANEL_DARK };
+/// The surface of a button for the main action.
 pub const GREEN_SURFACE: Surface = Surface { face: GRASS_DARK, light: GRASS_LIGHT, dark: Color::Rgb(30, 56, 18) };
+/// The surface of a button for a destructive action.
 pub const RED_SURFACE: Surface = Surface { face: RED_STONE, light: RED_LIGHT, dark: RED_DARK };
+/// The surface of an ordinary button.
 pub const STONE_SURFACE: Surface = Surface { face: STONE, light: STONE_LIGHT, dark: STONE_DARK };
 
+/// Clears an area and gives it a background color.
 pub fn fill(buffer: &mut Buffer, area: Rect, color: Color) {
     let area = area.intersection(buffer.area);
     for position in area.positions() {
@@ -27,7 +38,7 @@ pub fn fill(buffer: &mut Buffer, area: Rect, color: Color) {
     }
 }
 
-/// Fills an area and gives it a lit top left edge and a shaded bottom right one.
+/// Fills an area, with lit top and left edges and shaded bottom and right edges.
 pub fn raised(buffer: &mut Buffer, area: Rect, surface: Surface) {
     let area = area.intersection(buffer.area);
     if area.width < 2 || area.height < 2 {
@@ -49,14 +60,16 @@ pub fn raised(buffer: &mut Buffer, area: Rect, surface: Surface) {
     buffer[(right, bottom)].set_char('▟');
 }
 
-/// Draws a titled panel and returns the space inside it.
+/// Draws a panel with a title, and returns the space inside it.
 pub fn panel(buffer: &mut Buffer, area: Rect, title: &str) -> Rect {
     raised(buffer, area, PANEL_SURFACE);
     text(buffer, area.x + 2, area.y, area.width.saturating_sub(4), &format!(" {title} "), GOLD, true);
     Rect::new(area.x + 3, area.y + 1, area.width.saturating_sub(6), area.height.saturating_sub(2))
 }
 
-/// Writes text over whatever background is already there, and returns the column after it.
+/// Writes text on top of the current background, and returns the column after it.
+///
+/// At most `width` columns are used.
 pub fn text(buffer: &mut Buffer, x: u16, y: u16, width: u16, text: &str, color: Color, bold: bool) -> u16 {
     if !buffer.area.contains((x, y).into()) {
         return x;
@@ -66,17 +79,19 @@ pub fn text(buffer: &mut Buffer, x: u16, y: u16, width: u16, text: &str, color: 
     buffer.set_stringn(x, y, text, width as usize, style).0
 }
 
+/// Writes text in the center of an area, on row `y`.
 pub fn text_centered(buffer: &mut Buffer, area: Rect, y: u16, value: &str, color: Color, bold: bool) {
     let width = (value.chars().count() as u16).min(area.width);
     text(buffer, area.x + (area.width - width) / 2, y, width, value, color, bold);
 }
 
+/// Writes text that ends just before the column `right`.
 pub fn text_right(buffer: &mut Buffer, right: u16, y: u16, value: &str, color: Color, bold: bool) {
     let width = value.chars().count() as u16;
     text(buffer, right.saturating_sub(width), y, width, value, color, bold);
 }
 
-/// A three-row button. When focused it gets a bright outline and arrows.
+/// Draws a button. A focused button has a bright outline and arrows.
 pub fn button(buffer: &mut Buffer, area: Rect, label: &str, surface: Surface, focused: bool) {
     let surface = if focused { Surface { light: TEXT, dark: TEXT, ..surface } } else { surface };
     raised(buffer, area, surface);
@@ -84,7 +99,7 @@ pub fn button(buffer: &mut Buffer, area: Rect, label: &str, surface: Surface, fo
     text_centered(buffer, area, area.y + area.height / 2, &label, TEXT, true);
 }
 
-/// A segmented bar in the style of an experience bar.
+/// Draws a segmented bar that is filled up to `ratio`, which is between 0 and 1.
 pub fn bar(buffer: &mut Buffer, x: u16, y: u16, width: u16, ratio: f64, filled: Color, empty: Color) {
     let lit = (f64::from(width) * ratio.clamp(0.0, 1.0)).round() as u16;
     let lit = if ratio > 0.0 { lit.max(1) } else { lit };
@@ -94,6 +109,7 @@ pub fn bar(buffer: &mut Buffer, x: u16, y: u16, width: u16, ratio: f64, filled: 
     }
 }
 
+/// The letters of the logo. Each `#` is a filled pixel.
 const LETTERS: [(char, [&str; 5]); 6] = [
     ('M', ["#...#", "##.##", "#.#.#", "#...#", "#...#"]),
     ('C', ["####", "#...", "#...", "#...", "####"]),
@@ -103,7 +119,9 @@ const LETTERS: [(char, [&str; 5]); 6] = [
     ('V', ["#...#", "#...#", "#...#", ".#.#.", "..#.."]),
 ];
 
-/// A strip of grass-topped dirt, with the title carved into it when it's tall enough.
+/// Draws a strip of dirt with grass on top, the title and a phrase.
+///
+/// The title is drawn as large pixels if the area has at least 6 rows.
 pub fn header(buffer: &mut Buffer, area: Rect, splash: &str) {
     let large = area.height >= 6;
     let logo = if large { logo_pixels("MCSERV") } else { vec![] };
@@ -139,6 +157,7 @@ pub fn header(buffer: &mut Buffer, area: Rect, splash: &str) {
     }
 }
 
+/// Returns the coordinates of the filled pixels of a word in the logo's letters.
 fn logo_pixels(word: &str) -> Vec<(i32, i32)> {
     let mut pixels = vec![];
     let mut offset = 0;
@@ -152,6 +171,7 @@ fn logo_pixels(word: &str) -> Vec<(i32, i32)> {
     pixels
 }
 
+/// Returns the color of a pixel in the header: grass at the top, and dirt below it.
 fn ground(x: i32, y: i32) -> Color {
     let grass_depth = 1 + (noise(x, 99) % 2) as i32;
     let shades = if y <= grass_depth { [GRASS, GRASS_LIGHT, GRASS_DARK] } else { [DIRT, DIRT_LIGHT, DIRT_DARK] };
@@ -162,26 +182,28 @@ fn ground(x: i32, y: i32) -> Color {
     }
 }
 
-/// A fixed pseudo-random number per pixel, so the texture never flickers.
+/// Returns a pseudo-random number that is always the same for a pixel.
 fn noise(x: i32, y: i32) -> u32 {
     let mut value = (x as u32).wrapping_mul(374_761_393).wrapping_add((y as u32).wrapping_mul(668_265_263));
     value = (value ^ (value >> 13)).wrapping_mul(1_274_126_177);
     (value ^ (value >> 16)) >> 4
 }
 
+/// The frames of the animation that shows ongoing work.
 const SPINNER: [&str; 8] = ["⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽", "⣾"];
 
+/// Returns the frame of the animation for this tick.
 pub fn spinner(tick: usize) -> &'static str {
     SPINNER[tick % SPINNER.len()]
 }
 
-/// An on/off switch, eight columns wide.
+/// Draws an on/off switch, which is up to eight columns wide.
 pub fn toggle(buffer: &mut Buffer, x: u16, y: u16, on: bool) {
     let (value, color) = if on { ("□■ On", GOOD) } else { ("■□ Off", MUTED) };
     text(buffer, x, y, 8, value, color, on);
 }
 
-/// A value picked from a list, with arrows while it's focused.
+/// Draws a value from a list, with arrows if it is focused.
 pub fn chooser(buffer: &mut Buffer, x: u16, y: u16, value: &str, focused: bool) {
     if focused {
         text(buffer, x.saturating_sub(2), y, 1, "◀", GRASS_LIGHT, false);
@@ -192,7 +214,7 @@ pub fn chooser(buffer: &mut Buffer, x: u16, y: u16, value: &str, focused: bool) 
     }
 }
 
-/// Drawn at the right edge of a list that doesn't fit.
+/// Draws a scrollbar at the right edge of a list, if the list has more lines than fit.
 pub fn scrollbar(buffer: &mut Buffer, list: Rect, first: usize, count: usize) {
     let height = usize::from(list.height);
     if count <= height || height == 0 {
@@ -206,6 +228,7 @@ pub fn scrollbar(buffer: &mut Buffer, list: Rect, first: usize, count: usize) {
     }
 }
 
+/// Breaks text into lines of at most `width` characters, between words where possible.
 pub fn wrap(message: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = vec![];
@@ -230,7 +253,7 @@ pub fn wrap(message: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Green when there's room to spare, red when there's hardly any left.
+/// Returns a color from green at 0 through yellow to red at 1.
 pub fn heat(ratio: f64) -> Color {
     let mix = |from: (f64, f64, f64), to: (f64, f64, f64), amount: f64| {
         let channel = |a: f64, b: f64| (a + (b - a) * amount) as u8;
@@ -241,11 +264,13 @@ pub fn heat(ratio: f64) -> Color {
     if ratio < 0.5 { mix(low, middle, ratio * 2.0) } else { mix(middle, high, ratio * 2.0 - 1.0) }
 }
 
-/// A filled graph with the newest value on the right. Braille characters give it two columns and
-/// four rows of dots per cell. Values are between 0 and 1, and every row is colored by its height.
-/// `share` is the part of the values that stands out at the bottom.
+/// Draws a filled graph with the newest value on the right.
+///
+/// The values are between 0 and 1. Braille characters give every cell two columns and four rows of
+/// dots. `color` receives the height of a row and returns its color. `share` is the part of the
+/// values that is highlighted from the bottom up.
 pub fn graph(buffer: &mut Buffer, area: Rect, values: &[f64], share: &[f64], color: impl Fn(f64) -> Color) {
-    // The dots of a braille cell, from the bottom up, for its left and right column
+    // The bits of the dots in a braille character, from the bottom up, for its left and right column
     const DOTS: [[u32; 4]; 2] = [[0x40, 0x04, 0x02, 0x01], [0x80, 0x20, 0x10, 0x08]];
     let (columns, rows) = (usize::from(area.width) * 2, usize::from(area.height) * 4);
     if columns == 0 || rows == 0 {
@@ -279,7 +304,7 @@ pub fn graph(buffer: &mut Buffer, area: Rect, values: &[f64], share: &[f64], col
     }
 }
 
-/// Fits a full history to the width there is. Time that wasn't measured yet stays empty.
+/// Resamples a history to a number of columns. Columns without measurements are `None`.
 fn resample(values: &[f64], columns: usize) -> Vec<Option<f64>> {
     let history = crate::stats::HISTORY;
     let missing = history.saturating_sub(values.len());
@@ -288,7 +313,7 @@ fn resample(values: &[f64], columns: usize) -> Vec<Option<f64>> {
             let start = column * history / columns;
             let end = ((column + 1) * history / columns).max(start + 1);
             let samples: Vec<f64> = (start..end).filter_map(|index| values.get(index.checked_sub(missing)?).copied()).collect();
-            // The highest one, so short spikes don't disappear
+            // The highest value keeps short spikes visible
             samples.into_iter().reduce(f64::max)
         })
         .collect()

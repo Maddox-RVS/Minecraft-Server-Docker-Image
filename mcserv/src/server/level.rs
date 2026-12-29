@@ -1,4 +1,6 @@
-//! Reads what a world's level.dat says about it. See https://minecraft.wiki/w/Java_Edition_level_format
+//! Reading the properties of a world from its `level.dat`.
+//!
+//! See <https://minecraft.wiki/w/Java_Edition_level_format>.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -8,16 +10,26 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::GzDecoder;
 
+/// The maximum number of bytes unpacked from a `level.dat`.
 const MAX_SIZE: u64 = 64 * 1024 * 1024;
+/// The maximum depth of nested tags.
 const MAX_DEPTH: usize = 512;
 
+/// The properties of a world that its `level.dat` records.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Level {
-    /// The Minecraft version that last saved the world, which it only records since 1.9.
+    /// The Minecraft version that last saved the world. Versions before 1.9 do not record it.
     pub version: Option<String>,
+    /// Whether the world is in hardcore mode.
     pub hardcore: bool,
 }
 
+/// Reads the `level.dat` in a world folder.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be opened, is not compressed with gzip, or has invalid
+/// contents.
 pub fn read(world: &Path) -> Result<Level> {
     let path = world.join("level.dat");
     let file = File::open(&path).with_context(|| format!("could not open {}", path.display()))?;
@@ -29,6 +41,11 @@ pub fn read(world: &Path) -> Result<Level> {
     parse(&bytes).context("level.dat is damaged")
 }
 
+/// Finds the properties in the unpacked contents of a `level.dat`.
+///
+/// # Errors
+///
+/// Returns an error if the contents are not a valid tag tree with a `Data` tag.
 fn parse(bytes: &[u8]) -> Result<Level> {
     let mut reader = Reader { bytes };
     ensure!(reader.byte()? == 10, "it doesn't start with a compound tag");
@@ -42,15 +59,20 @@ fn parse(bytes: &[u8]) -> Result<Level> {
     })
 }
 
-/// Only keeps the kinds of values that are used, the rest is skipped.
+/// A value in the tag tree. Values of unused kinds are skipped while reading.
 enum Tag {
+    /// An integer of any size.
     Number(i64),
+    /// A string.
     Text(String),
+    /// A set of named tags.
     Compound(HashMap<String, Tag>),
+    /// A value of a kind that is not kept.
     Other,
 }
 
 impl Tag {
+    /// Returns a named tag inside a compound tag.
     fn get(&self, key: &str) -> Option<&Tag> {
         match self {
             Tag::Compound(tags) => tags.get(key),
@@ -58,6 +80,7 @@ impl Tag {
         }
     }
 
+    /// Returns the contents of a string tag.
     fn text(&self) -> Option<&str> {
         match self {
             Tag::Text(text) => Some(text),
@@ -66,36 +89,73 @@ impl Tag {
     }
 }
 
+/// A cursor that reads the binary tag format from a byte slice.
 struct Reader<'a> {
+    /// The bytes that are not read yet.
     bytes: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
+    /// Takes the next `count` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if fewer bytes are left.
     fn take(&mut self, count: usize) -> Result<&'a [u8]> {
         let (taken, rest) = self.bytes.split_at_checked(count).context("it ends too early")?;
         self.bytes = rest;
         Ok(taken)
     }
 
+    /// Reads a big-endian signed integer of `size` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if fewer bytes are left.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size` is 0.
     fn number(&mut self, size: usize) -> Result<i64> {
         let bytes = self.take(size)?;
         let start = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
         Ok(bytes.iter().fold(start, |value, byte| value << 8 | i64::from(*byte)))
     }
 
+    /// Reads one byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no bytes are left.
     fn byte(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
 
+    /// Reads the length of a list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the length is negative or too few bytes are left.
     fn length(&mut self) -> Result<usize> {
         usize::try_from(self.number(4)?).context("a list has a negative length")
     }
 
+    /// Reads a string with its length in front.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if too few bytes are left.
     fn text(&mut self) -> Result<String> {
         let length = self.number(2)? as u16;
         Ok(String::from_utf8_lossy(self.take(length.into())?).into_owned())
     }
 
+    /// Reads the contents of a tag. `kind` is the tag's type number and `depth` its nesting depth.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kind is unknown, the tags are nested deeper than [`MAX_DEPTH`], or
+    /// too few bytes are left.
     fn value(&mut self, kind: u8, depth: usize) -> Result<Tag> {
         ensure!(depth < MAX_DEPTH, "it's nested too deeply");
         Ok(match kind {
@@ -134,18 +194,28 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// Skips `count` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if fewer bytes are left.
     fn skip(&mut self, count: usize) -> Result<Tag> {
         self.take(count)?;
         Ok(Tag::Other)
     }
 
+    /// Skips a list with items of `item` bytes each.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the length is invalid or too few bytes are left.
     fn skip_list(&mut self, item: usize) -> Result<Tag> {
         let length = self.length()?;
         self.skip(length.checked_mul(item).context("a list is too long")?)
     }
 }
 
-/// Builds a minimal level.dat for tests.
+/// Builds a minimal `level.dat` for tests.
 #[cfg(test)]
 pub fn sample(version: Option<&str>, hardcore: bool) -> Vec<u8> {
     use std::io::Write;

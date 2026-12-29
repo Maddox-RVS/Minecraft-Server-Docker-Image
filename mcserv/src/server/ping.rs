@@ -1,5 +1,6 @@
-//! Asks the server for its player count the way the multiplayer screen does.
-//! See https://minecraft.wiki/w/Java_Edition_protocol/Server_List_Ping
+//! Asking the server for its player count, the way the multiplayer screen does.
+//!
+//! See <https://minecraft.wiki/w/Java_Edition_protocol/Server_List_Ping>.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -9,19 +10,32 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// How long connecting, reading and writing can each take.
 const TIMEOUT: Duration = Duration::from_secs(1);
-/// Just before 1.7.2, the first release with the current protocol.
+/// The date from which versions use the current protocol, the release of 1.7.2.
 const NEW_PROTOCOL: &str = "2013-10-25";
-/// From the 1.6 snapshots on, servers wait for the longer request. Those before 1.5 reject it.
+/// The date from which servers expect the longer request, during the snapshots of 1.6.
+///
+/// Servers before 1.5 refuse that request.
 const LONG_REQUEST: &str = "2013-04-01";
+/// The maximum size of a reply in bytes.
 const MAX_RESPONSE: usize = 1024 * 1024;
 
+/// A server's player count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Players {
+    /// The number of players online.
     pub online: u64,
+    /// The number of players that can be online at once.
     pub max: u64,
 }
 
+/// Asks a server for its player count, in the protocol of the version with this release date.
+///
+/// # Errors
+///
+/// Returns an error if the server cannot be reached, does not answer in time, or sends an invalid
+/// reply.
 pub fn players(ip: &str, port: u16, released: &str) -> Result<Players> {
     let address = (ip, port).to_socket_addrs()?.next().context("the server has no address")?;
     let stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
@@ -30,7 +44,13 @@ pub fn players(ip: &str, port: u16, released: &str) -> Result<Players> {
     if released < NEW_PROTOCOL { legacy_players(stream, ip, port, released) } else { modern_players(stream, ip, port) }
 }
 
-/// Before 1.7 the server answers with one line of text, ending in `§online§max` or `\0online\0max`.
+/// Asks for the player count in the protocol used before 1.7.
+///
+/// The server answers with one line of text that ends in `§online§max` or `\0online\0max`.
+///
+/// # Errors
+///
+/// Returns an error if the connection fails or the reply is invalid.
 fn legacy_players(mut stream: TcpStream, ip: &str, port: u16, released: &str) -> Result<Players> {
     let mut request = vec![0xfe, 0x01];
     if released >= LONG_REQUEST {
@@ -54,12 +74,18 @@ fn legacy_players(mut stream: TcpStream, ip: &str, port: u16, released: &str) ->
     parse_legacy_players(&String::from_utf16_lossy(&characters))
 }
 
+/// Appends text as UTF-16 with its length in front.
 fn write_legacy_text(buffer: &mut Vec<u8>, text: &str) {
     let characters: Vec<u16> = text.encode_utf16().collect();
     buffer.extend((characters.len() as u16).to_be_bytes());
     buffer.extend(characters.iter().flat_map(|character| character.to_be_bytes()));
 }
 
+/// Reads the player count from the end of an old server's reply.
+///
+/// # Errors
+///
+/// Returns an error if the reply does not end in two numbers.
 fn parse_legacy_players(text: &str) -> Result<Players> {
     let mut parts = text.rsplit(if text.contains('\0') { '\0' } else { '§' });
     let mut next = || parts.next().and_then(|part| part.parse().ok()).context("the reply has no player count");
@@ -67,6 +93,11 @@ fn parse_legacy_players(text: &str) -> Result<Players> {
     Ok(Players { online: next()?, max })
 }
 
+/// Asks for the status in the protocol used since 1.7.
+///
+/// # Errors
+///
+/// Returns an error if the connection fails or the reply is invalid.
 fn modern_players(mut stream: TcpStream, ip: &str, port: u16) -> Result<Players> {
     let mut handshake = vec![0x00]; // packet id
     write_varint(&mut handshake, -1); // protocol version: unknown, only asking for the status
@@ -94,12 +125,18 @@ fn modern_players(mut stream: TcpStream, ip: &str, port: u16) -> Result<Players>
     parse_players(&json)
 }
 
+/// Reads the player count from a JSON status.
+///
+/// # Errors
+///
+/// Returns an error if the status is not valid JSON or has no player count.
 fn parse_players(json: &[u8]) -> Result<Players> {
     let status: Value = serde_json::from_slice(json)?;
     let count = |key: &str| status["players"][key].as_u64().context("the reply has no player count");
     Ok(Players { online: count("online")?, max: count("max")? })
 }
 
+/// Appends a number in the protocol's variable-length format.
 fn write_varint(buffer: &mut Vec<u8>, value: i32) {
     let mut value = value as u32;
     while value >= 0x80 {
@@ -109,6 +146,11 @@ fn write_varint(buffer: &mut Vec<u8>, value: i32) {
     buffer.push(value as u8);
 }
 
+/// Reads a number in the protocol's variable-length format.
+///
+/// # Errors
+///
+/// Returns an error if reading fails or the number is longer than five bytes.
 fn read_varint(reader: &mut impl Read) -> Result<i32> {
     let mut value = 0u32;
     for shift in (0..35).step_by(7) {

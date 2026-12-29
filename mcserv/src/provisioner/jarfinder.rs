@@ -1,23 +1,36 @@
+//! Mojang's version list and server downloads.
+
 use serde_json::Value;
 use anyhow::Result;
 
 use super::http;
 
+/// The address of Mojang's list of Minecraft versions.
 const JAR_MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
+/// A Minecraft version in Mojang's list.
 #[derive(Debug, Clone)]
 pub struct JarVersion {
+    /// The name of the version, such as `1.21.11`.
     pub version_id: String,
+    /// Mojang's name for the kind of version, such as `release` or `snapshot`.
     pub version_type: String,
-    /// When it came out, such as `2019-04-23T14:52:44+00:00`. Sorts correctly as text.
+    /// The release date, such as `2019-04-23T14:52:44+00:00`.
+    ///
+    /// Dates in this format can be compared as text.
     pub released: String,
+    /// The address of the details of this version.
     pub jar_info_url: String,
 }
 
-/// Mojang doesn't provide server jars for anything older than 1.2.5.
+/// The release date of 1.2.5, the first version that Mojang provides a server jar for.
 const OLDEST_SERVER: &str = "2012-03-29";
 
 /// Lists every version that has a server jar, newest first.
+///
+/// # Errors
+///
+/// Returns an error if Mojang's list cannot be downloaded or an entry lacks a field.
 pub fn get_jar_versions() -> Result<Vec<JarVersion>> {
     let json: Value = http::get_json(JAR_MANIFEST_URL)?;
     let versions = &json["versions"]
@@ -58,25 +71,38 @@ pub fn get_jar_versions() -> Result<Vec<JarVersion>> {
     Ok(jar_versions)
 }
 
-/// Everything needed to download and run a server jar.
+/// The information needed to download and run a server jar.
 #[derive(Debug)]
 pub struct JarDownload {
+    /// The address of the jar.
     pub url: String,
+    /// The checksum the jar must have.
     pub checksum: Checksum,
-    /// Zero when it isn't known beforehand.
+    /// The size in bytes, or 0 if it is not known.
     pub size: u64,
+    /// The lowest Java version that can run the jar.
     pub java_version: u32,
-    /// Which build of the version this is, empty for vanilla.
+    /// The build of the version, or an empty string for Vanilla.
     pub build: String,
 }
 
+/// The expected checksum of a download.
 #[derive(Debug)]
 pub enum Checksum {
+    /// A SHA-1 checksum in lowercase hexadecimal.
     Sha1(String),
+    /// A SHA-256 checksum in lowercase hexadecimal.
     Sha256(String),
+    /// No checksum is published for the download.
     None,
 }
 
+/// Finds the server jar in the details of a Minecraft version.
+///
+/// # Errors
+///
+/// Returns an error if the details cannot be downloaded or lack a field, or the version has no
+/// server jar.
 pub fn get_jar_download_from_jar_info_url(jar_info_url: &str) -> Result<JarDownload> {
     let version_info_json: Value = http::get_json(jar_info_url)?;
     let server = version_info_json["downloads"]["server"]
@@ -93,7 +119,7 @@ pub fn get_jar_download_from_jar_info_url(jar_info_url: &str) -> Result<JarDownl
     let size = server["size"]
         .as_u64()
         .ok_or_else(|| anyhow::anyhow!("missing or non-number size field: {server:#?}"))?;
-    // The oldest versions don't list a Java version, they all run on Java 8
+    // The oldest versions list no Java version, and all of them run on Java 8
     let java_version = version_info_json["javaVersion"]["majorVersion"].as_u64().unwrap_or(8) as u32;
     Ok(JarDownload { url, checksum: Checksum::Sha1(sha1), size, java_version, build: String::new() })
 }

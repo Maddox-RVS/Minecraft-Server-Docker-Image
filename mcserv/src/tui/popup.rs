@@ -1,4 +1,4 @@
-//! Everything that opens on top of a tab.
+//! The windows that open on top of a tab.
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyCode;
@@ -15,20 +15,25 @@ use crate::server::players::List;
 use crate::worlds::archive::size_text;
 use crate::worlds::{self, NewWorld, WorldKind};
 
-/// Whether a popup is done.
+/// Whether a popup stays open after it handled something.
 pub enum Step {
+    /// The popup stays open.
     Stay,
+    /// The popup closes.
     Close,
 }
 
-/// What an answer leads to.
+/// What happens after a choice.
 #[derive(Clone)]
 pub enum Choice {
+    /// Sends a command to the service.
     Send(Command),
+    /// Opens another popup.
     Open(Box<Popup>),
 }
 
 impl Choice {
+    /// Carries out the choice and closes the popup it was made in.
     fn take(self, app: &mut App) -> Step {
         match self {
             Choice::Send(command) => app.send(command),
@@ -38,22 +43,34 @@ impl Choice {
     }
 }
 
+/// A window on top of the open tab.
 #[derive(Clone)]
 pub enum Popup {
+    /// A list of choices.
     Menu(Menu),
+    /// A question with two answers.
     Confirm(Confirm),
+    /// A single line of text to enter.
     Input(Input),
+    /// The version picker.
     Versions(VersionPicker),
+    /// The form for a new world.
     NewWorld(NewWorldForm),
+    /// The import of an upload.
     Upload(UploadPopup),
 }
 
-// Which part of a popup a click landed on, above any row number
+// The numbers of parts that are not rows, which are higher than the number of any row
+
+/// The button that cancels.
 const NO: usize = 10_000;
+/// The button that goes ahead.
 const YES: usize = 10_001;
+/// The switch in the version picker.
 const SWITCH: usize = 10_002;
 
 impl Popup {
+    /// Handles a key press.
     pub fn on_key(&mut self, app: &mut App, key: KeyCode) -> Step {
         match self {
             Popup::Menu(menu) => menu.on_key(app, key),
@@ -65,7 +82,7 @@ impl Popup {
         }
     }
 
-    /// Whether there's something to type in. Elsewhere, pasted letters would count as answers.
+    /// Returns whether the focused part accepts text.
     pub fn takes_text(&self) -> bool {
         match self {
             Popup::Menu(_) | Popup::Confirm(_) => false,
@@ -75,6 +92,7 @@ impl Popup {
         }
     }
 
+    /// Handles a turn of the mouse wheel, given as an arrow key.
     pub fn on_scroll(&mut self, app: &mut App, key: KeyCode) -> Step {
         match self {
             Popup::Menu(_) | Popup::Versions(_) => self.on_key(app, key),
@@ -82,6 +100,7 @@ impl Popup {
         }
     }
 
+    /// Handles a click on the part with this number.
     pub fn on_click(&mut self, app: &mut App, index: usize) -> Step {
         match self {
             Popup::Menu(menu) => {
@@ -101,6 +120,7 @@ impl Popup {
         }
     }
 
+    /// Handles a new snapshot.
     pub fn on_update(&mut self, app: &mut App) -> Step {
         match self {
             Popup::Upload(upload) => upload.on_update(app),
@@ -108,6 +128,7 @@ impl Popup {
         }
     }
 
+    /// Handles the arrival of a version list.
     pub fn on_versions(&mut self, app: &mut App) -> Step {
         if let Popup::Versions(picker) = self
             && picker.search.is_empty()
@@ -117,6 +138,7 @@ impl Popup {
         Step::Stay
     }
 
+    /// Handles the outcome of a command.
     pub fn on_done(&mut self, app: &mut App, command: &Command, result: &Result<(), String>) -> Step {
         match self {
             Popup::Input(input) if input.sent.as_ref() == Some(command) => {
@@ -132,7 +154,7 @@ impl Popup {
         }
     }
 
-    /// What the keys do, for the line at the bottom.
+    /// Returns the keys that the popup uses, with what they do.
     pub fn keys(&self) -> &'static [(&'static str, &'static str)] {
         match self {
             Popup::Menu(_) => &[("▲ ▼", "move"), ("Enter", "choose"), ("Esc", "back")],
@@ -145,6 +167,7 @@ impl Popup {
         }
     }
 
+    /// Draws the popup over a darkened screen, and makes only the popup clickable.
     pub fn draw(&self, app: &mut App, buffer: &mut Buffer, area: Rect) {
         app.targets.clear();
         for position in buffer.area.positions() {
@@ -165,7 +188,7 @@ impl Popup {
     }
 }
 
-/// Errors are shown in the popup itself, so nothing has to be typed again.
+/// Closes a popup after a success, or shows the error inside it and keeps it open.
 fn finish(app: &mut App, shown: &mut Option<String>, result: &Result<(), String>) -> Step {
     match result {
         Ok(()) => Step::Close,
@@ -177,6 +200,7 @@ fn finish(app: &mut App, shown: &mut Option<String>, result: &Result<(), String>
     }
 }
 
+/// Returns a darker version of a color.
 fn dimmed(color: Color) -> Color {
     match color {
         Color::Rgb(r, g, b) => Color::Rgb(r / 5 * 2, g / 5 * 2, b / 5 * 2),
@@ -184,12 +208,17 @@ fn dimmed(color: Color) -> Color {
     }
 }
 
+/// The clickable areas of a popup, with the number of each part.
 type Targets = Vec<(Rect, usize)>;
 
+/// Draws an empty window in the center of an area, and returns the space inside it.
 fn window(buffer: &mut Buffer, area: Rect, width: u16, height: u16, title: &str) -> Rect {
     panel(buffer, area.centered(Constraint::Length(width), Constraint::Length(height)), title)
 }
 
+/// Draws a pair of buttons at the bottom of a window.
+///
+/// `yes_focused` tells which one is focused, if either is.
 fn buttons(buffer: &mut Buffer, inner: Rect, no: &str, yes: &str, surface: Surface, yes_focused: Option<bool>) -> Targets {
     let row = Rect::new(inner.x, inner.bottom().saturating_sub(3), inner.width, 3);
     let [no_area, yes_area] = Layout::horizontal([Constraint::Fill(1); 2]).spacing(2).areas(row);
@@ -198,6 +227,7 @@ fn buttons(buffer: &mut Buffer, inner: Rect, no: &str, yes: &str, surface: Surfa
     vec![(no_area, NO), (yes_area, YES)]
 }
 
+/// Writes wrapped text, and returns the row below it.
 fn paragraph(buffer: &mut Buffer, inner: Rect, y: u16, value: &str, color: Color) -> u16 {
     let lines = wrap(value, inner.width.into());
     for (row, line) in lines.iter().enumerate() {
@@ -206,7 +236,7 @@ fn paragraph(buffer: &mut Buffer, inner: Rect, y: u16, value: &str, color: Color
     y + lines.len() as u16
 }
 
-/// A box to type in. Long text scrolls, so the end is always visible.
+/// Draws a text field. If the text is too long, only its end is visible.
 fn field(buffer: &mut Buffer, area: Rect, value: &str, focused: bool) {
     fill(buffer, area, PANEL_DARK);
     let room = usize::from(area.width).saturating_sub(3);
@@ -218,6 +248,7 @@ fn field(buffer: &mut Buffer, area: Rect, value: &str, focused: bool) {
     text(buffer, area.x + 1, area.y, area.width.saturating_sub(1), &shown, if focused { TEXT } else { MUTED }, false);
 }
 
+/// Highlights a row if it is focused.
 fn row(buffer: &mut Buffer, line: Rect, focused: bool) {
     if focused {
         fill(buffer, line, ROW_SELECTED);
@@ -227,36 +258,49 @@ fn row(buffer: &mut Buffer, line: Rect, focused: bool) {
 
 // ---- Menu ----
 
+/// A choice in a [`Menu`].
 #[derive(Clone)]
 pub struct Entry {
+    /// The text to show.
     label: String,
+    /// Whether the choice is destructive, which makes it red.
     danger: bool,
+    /// What the entry leads to, or `None` if it is not available.
     choice: Option<Choice>,
 }
 
 impl Entry {
+    /// Creates an ordinary entry.
     pub fn new(label: &str, choice: Choice) -> Self {
         Self { label: label.into(), danger: false, choice: Some(choice) }
     }
 
+    /// Creates an entry for a destructive choice.
     pub fn danger(label: &str, choice: Choice) -> Self {
         Self { danger: true, ..Self::new(label, choice) }
     }
 
+    /// Creates an entry that cannot be chosen.
     pub fn disabled(label: &str) -> Self {
         Self { label: label.into(), danger: false, choice: None }
     }
 }
 
+/// A popup with a list of choices.
 #[derive(Clone)]
 pub struct Menu {
+    /// The title of the window.
     pub title: String,
+    /// The notes above the choices.
     pub lines: Vec<String>,
+    /// The choices.
     pub entries: Vec<Entry>,
+    /// The position of the selected choice.
     pub selected: usize,
 }
 
 impl Menu {
+    /// Handles a key press.
     fn on_key(&mut self, app: &mut App, key: KeyCode) -> Step {
         let count = self.entries.len().max(1);
         match key {
@@ -273,6 +317,7 @@ impl Menu {
         Step::Stay
     }
 
+    /// Draws the menu.
     fn draw(&self, buffer: &mut Buffer, area: Rect) -> Targets {
         let notes: Vec<String> = self.lines.iter().flat_map(|line| wrap(line, 42)).collect();
         let gap = u16::from(!notes.is_empty());
@@ -302,21 +347,28 @@ impl Menu {
 
 // ---- Confirm ----
 
+/// A popup that asks for confirmation.
 #[derive(Clone)]
 pub struct Confirm {
+    /// The title of the window.
     title: String,
+    /// The question.
     text: String,
+    /// The label of the button that goes ahead.
     yes: String,
+    /// Whether that button is focused.
     yes_focused: bool,
+    /// What happens after confirming.
     choice: Choice,
 }
 
 impl Confirm {
-    /// Starts on "Cancel", as these are the things worth a second look.
+    /// Creates the popup with the "Cancel" button focused.
     pub fn new(title: &str, text: impl Into<String>, yes: &str, choice: Choice) -> Self {
         Self { title: title.into(), text: text.into(), yes: yes.into(), yes_focused: false, choice }
     }
 
+    /// Handles a key press.
     fn on_key(&mut self, app: &mut App, key: KeyCode) -> Step {
         match key {
             KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h' | 'l') => {
@@ -330,10 +382,12 @@ impl Confirm {
         }
     }
 
+    /// Carries out the choice if the answer is yes, and closes the popup.
     fn answer(&self, app: &mut App, yes: bool) -> Step {
         if yes { self.choice.clone().take(app) } else { Step::Close }
     }
 
+    /// Draws the question and its buttons.
     fn draw(&self, buffer: &mut Buffer, area: Rect) -> Targets {
         let lines = wrap(&self.text, 48);
         let inner = window(buffer, area, 54, lines.len() as u16 + 7, &self.title);
@@ -346,30 +400,44 @@ impl Confirm {
 
 // ---- Text input ----
 
+/// What an [`Input`] is for.
 #[derive(Clone)]
 pub enum InputKind {
+    /// The name of a player to put on the whitelist.
     AddPlayer,
+    /// The new name for the world with this name.
     RenameWorld(String),
+    /// The number of backups to keep.
     BackupKeep,
+    /// The value of this option in `server.properties`.
     Property(String),
 }
 
+/// A popup with a text field.
 #[derive(Clone)]
 pub struct Input {
+    /// The title of the window.
     title: String,
+    /// The explanation below the field.
     hint: String,
+    /// The text in the field.
     value: String,
+    /// What the text is for.
     kind: InputKind,
+    /// Why the text was refused.
     error: Option<String>,
+    /// The command that was sent and has no answer yet.
     sent: Option<Command>,
 }
 
 impl Input {
+    /// Creates the popup with `value` as its initial text.
     pub fn popup(title: &str, hint: &str, value: &str, kind: InputKind) -> Popup {
         let (title, hint, value) = (title.into(), hint.into(), value.into());
         Popup::Input(Self { title, hint, value, kind, error: None, sent: None })
     }
 
+    /// Handles a key press.
     fn on_key(&mut self, app: &mut App, key: KeyCode) -> Step {
         match key {
             KeyCode::Esc => return Step::Close,
@@ -394,10 +462,15 @@ impl Input {
         Step::Stay
     }
 
+    /// Converts the text to a command.
+    ///
+    /// # Errors
+    ///
+    /// Returns the message to show if the text is not valid.
     fn command(&self, app: &App) -> Result<Command, String> {
         let value = self.value.trim();
         Ok(match &self.kind {
-            // Being let in is the usual reason to add someone, the rest is one click away in the list
+            // A new player only gets on the whitelist. The list has switches for the rest.
             InputKind::AddPlayer => {
                 if !crate::server::players::is_valid_name(value) {
                     return Err("Names have up to 16 letters, numbers and underscores".into());
@@ -417,6 +490,7 @@ impl Input {
         })
     }
 
+    /// Draws the field, its explanation and the buttons.
     fn draw(&self, buffer: &mut Buffer, area: Rect) -> Targets {
         let note = match (&self.error, &self.sent) {
             (Some(error), _) => (error.as_str(), BAD),
@@ -433,15 +507,21 @@ impl Input {
 
 // ---- Version picker ----
 
+/// A popup that lists the versions of a jar type.
 #[derive(Clone)]
 pub struct VersionPicker {
+    /// The jar type whose versions are listed.
     jar_type: JarType,
+    /// The text that the listed versions must contain.
     search: String,
+    /// Whether previews are listed.
     snapshots: bool,
+    /// The position of the selected version among the listed ones.
     selected: usize,
 }
 
 impl VersionPicker {
+    /// Creates the picker for the selected jar type.
     pub fn new(app: &App) -> Self {
         let config = app.snapshot.config.as_ref();
         let jar_type = config.map(|config| config.server.jar_type).unwrap_or_default();
@@ -451,23 +531,25 @@ impl VersionPicker {
         picker
     }
 
+    /// Returns the version that is currently configured.
     fn current(app: &App) -> Option<&str> {
         app.snapshot.config.as_ref().map(|config| config.server.version.as_str())
     }
 
+    /// Selects the configured version, or the first one if that is not listed.
     fn select_current(&mut self, app: &App) {
         let current = Self::current(app);
         self.selected = self.matching(app).iter().position(|version| Some(version.id.as_str()) == current).unwrap_or(0);
     }
 
-    /// The versions that fit the search and the switch, newest first.
+    /// Returns the versions that match the search and the switch, newest first.
     fn matching<'a>(&self, app: &'a App) -> Vec<&'a Version> {
         let versions = match &app.versions {
             Some((jar_type, Ok(versions))) if *jar_type == self.jar_type => versions,
             _ => return vec![],
         };
         let search = self.search.to_lowercase();
-        // The one in use is always there, or the list would open on another one
+        // The configured version is listed even if it is a preview, so that it can be selected
         let current = Self::current(app);
         versions
             .iter()
@@ -476,6 +558,7 @@ impl VersionPicker {
             .collect()
     }
 
+    /// Handles a key press.
     fn on_key(&mut self, app: &mut App, key: KeyCode) -> Step {
         let last = self.matching(app).len().saturating_sub(1);
         match key {
@@ -513,6 +596,7 @@ impl VersionPicker {
         Step::Stay
     }
 
+    /// Draws the search field and the list of versions.
     fn draw(&self, app: &App, buffer: &mut Buffer, area: Rect) -> Targets {
         let inner = window(buffer, area, 50, area.height.min(24), &format!("{} version", self.jar_type));
         let switch = Rect::new(inner.x, inner.y, inner.width, 1);
@@ -570,23 +654,32 @@ impl VersionPicker {
 
 // ---- New world ----
 
+/// A popup with the options of a new world.
 #[derive(Clone)]
 pub struct NewWorldForm {
+    /// The options entered so far.
     world: NewWorld,
+    /// The kinds of terrain that the selected version supports.
     kinds: Vec<WorldKind>,
+    /// The focused row, where [`FORM_ROWS`] stands for the button.
     focus: usize,
+    /// Why the world was refused.
     error: Option<String>,
+    /// Whether the world was sent and there is no answer yet.
     waiting: bool,
 }
 
+/// The number of rows with options.
 const FORM_ROWS: usize = 5;
 
 impl NewWorldForm {
+    /// Creates an empty form.
     pub fn new(app: &App) -> Self {
         let kinds = WorldKind::available(&app.snapshot.released);
         Self { world: NewWorld::named(""), kinds, focus: 0, error: None, waiting: false }
     }
 
+    /// Handles a key press.
     fn on_key(&mut self, app: &mut App, key: KeyCode) -> Step {
         if key == KeyCode::Esc {
             return Step::Close;
@@ -619,6 +712,7 @@ impl NewWorldForm {
         Step::Stay
     }
 
+    /// Changes the option in the focused row to its next or previous value.
     fn change(&mut self, step: isize) {
         match self.focus {
             2 => {
@@ -631,6 +725,7 @@ impl NewWorldForm {
         }
     }
 
+    /// Sends the new world to the service if its name is allowed.
     fn create(&mut self, app: &mut App) -> Step {
         self.world.name = self.world.name.trim().into();
         self.world.seed = self.world.seed.trim().into();
@@ -647,6 +742,7 @@ impl NewWorldForm {
         Step::Stay
     }
 
+    /// Handles a click on a row or button.
     fn on_click(&mut self, app: &mut App, index: usize) -> Step {
         match index {
             NO => return Step::Close,
@@ -659,6 +755,7 @@ impl NewWorldForm {
         Step::Stay
     }
 
+    /// Draws the options and the buttons.
     fn draw(&self, _app: &App, buffer: &mut Buffer, area: Rect) -> Targets {
         let note = self.error.as_deref().unwrap_or("It's generated the first time you start the server with it.");
         let inner = window(buffer, area, 58, 14 + wrap(note, 52).len() as u16, "Create world");
@@ -693,27 +790,37 @@ impl NewWorldForm {
 
 // ---- Upload ----
 
-/// Waits for a file to arrive over SFTP, then shows what it is before anything is imported.
+/// A popup that lists the uploads, checks the chosen one, and imports it after a confirmation.
 #[derive(Clone)]
 pub struct UploadPopup {
+    /// What the upload is supposed to contain.
     kind: UploadKind,
+    /// The position of the selected upload.
     selected: usize,
     /// The upload being checked or reviewed.
     current: Option<String>,
-    /// The check was accepted, so its outcome will show up in a snapshot.
+    /// Whether the service accepted the check. Its outcome then appears in a snapshot.
     checking: bool,
-    /// How many snapshots in a row knew nothing about it. The first ones can still be older.
+    /// The number of snapshots in a row without a running job or an outcome.
+    ///
+    /// The first ones can be from before the check started.
     missing: usize,
+    /// The outcome of the check.
     review: Option<Review>,
+    /// The name for the imported world.
     name: String,
+    /// Why the import failed.
     error: Option<String>,
+    /// Whether the import was sent and there is no answer yet.
     importing: bool,
-    /// Asking whether to keep the file, which is what's chosen at first.
+    /// Whether the popup is asking whether to keep the file.
     leaving: bool,
+    /// Whether the button that deletes the file is focused.
     delete_focused: bool,
 }
 
 impl UploadPopup {
+    /// Creates the popup without a chosen upload.
     pub fn new(kind: UploadKind) -> Self {
         Self {
             kind,
@@ -730,6 +837,7 @@ impl UploadPopup {
         }
     }
 
+    /// Follows the selected upload and its check in a new snapshot.
     fn on_update(&mut self, app: &mut App) -> Step {
         self.selected = self.selected.min(app.snapshot.uploads.len().saturating_sub(1));
         if self.checking && self.review.is_none() {
@@ -739,7 +847,7 @@ impl UploadPopup {
                     self.name = review.name.clone();
                     self.review = Some(review.clone());
                 }
-                // The check ended without an outcome, for example because the container restarted
+                // The check ended without an outcome, for example after a restart of the container
                 None if app.snapshot.side_job.is_none() => {
                     self.missing += 1;
                     if self.missing > 3 {
@@ -752,10 +860,12 @@ impl UploadPopup {
         Step::Stay
     }
 
+    /// Returns to the list of uploads.
     fn reset(&mut self) {
         *self = Self::new(self.kind);
     }
 
+    /// Handles the outcome of a check or an import.
     fn on_done(&mut self, app: &mut App, command: &Command, result: &Result<(), String>) -> Step {
         match (command, result) {
             (Command::CheckUpload { .. }, Ok(())) if self.current.is_some() => {
@@ -774,6 +884,7 @@ impl UploadPopup {
         }
     }
 
+    /// Handles a key press.
     fn on_key(&mut self, app: &mut App, key: KeyCode) -> Step {
         let Some(review) = &self.review else {
             return self.on_waiting_key(app, key);
@@ -824,10 +935,11 @@ impl UploadPopup {
         Step::Stay
     }
 
+    /// Handles a key press in the list of uploads.
     fn on_waiting_key(&mut self, app: &mut App, key: KeyCode) -> Step {
         let count = app.snapshot.uploads.len().max(1);
         match key {
-            // A check that's still going on finishes by itself, and is cleaned up with the next one
+            // A check in progress continues, and the next check discards its outcome
             KeyCode::Esc | KeyCode::Char('q') => return Step::Close,
             _ if self.current.is_some() => {}
             KeyCode::Up => self.selected = (self.selected + count - 1) % count,
@@ -851,6 +963,7 @@ impl UploadPopup {
         Step::Stay
     }
 
+    /// Closes the popup without importing, and deletes the upload unless `keep` is set.
     fn leave(&mut self, app: &mut App, keep: bool) -> Step {
         match &self.review {
             Some(review) if !keep => app.send(Command::DeleteUpload(review.upload.clone())),
@@ -859,6 +972,7 @@ impl UploadPopup {
         Step::Close
     }
 
+    /// Handles a click on an upload or a button.
     fn on_click(&mut self, app: &mut App, index: usize) -> Step {
         match (index, self.leaving) {
             (NO, true) => self.leave(app, true),
@@ -873,6 +987,7 @@ impl UploadPopup {
         }
     }
 
+    /// Draws the list of uploads, or the outcome of the check.
     fn draw(&self, app: &App, buffer: &mut Buffer, area: Rect) -> Targets {
         let title = match self.kind {
             UploadKind::World => "Upload a world",
@@ -885,6 +1000,7 @@ impl UploadPopup {
         }
     }
 
+    /// Draws the instructions and the list of uploads.
     fn draw_waiting(&self, app: &App, buffer: &mut Buffer, area: Rect, title: &str) -> Targets {
         const ROWS: usize = 5;
         let what = match self.kind {
@@ -925,6 +1041,7 @@ impl UploadPopup {
         targets
     }
 
+    /// Draws the outcome of the check, or the question whether to keep the file.
     fn draw_review(&self, app: &App, buffer: &mut Buffer, area: Rect, title: &str, review: &Review) -> Targets {
         if let Some(error) = &review.error {
             let text_lines = wrap(&capitalized(error), 52);
@@ -961,12 +1078,12 @@ impl UploadPopup {
     }
 }
 
-/// How to reach the file transfer login.
+/// Returns the address of the SFTP login.
 pub fn sftp_address(app: &App) -> String {
     format!("sftp://files@localhost:{}", app.snapshot.ssh_port)
 }
 
-/// File names can contain anything, including characters that would mess up the screen.
+/// Returns a file name with its control characters replaced, as they would disturb the screen.
 pub fn printable(name: &str) -> String {
     name.chars().map(|character| if character.is_control() { '?' } else { character }).collect()
 }

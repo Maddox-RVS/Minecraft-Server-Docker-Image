@@ -1,3 +1,5 @@
+//! Following and buffering the server's log.
+
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -7,25 +9,30 @@ use std::time::SystemTime;
 
 use super::session::ERROR_LOG;
 
-/// The first version that logs to latest.log, 13w39a.
+/// The release date of 13w39a, the first version that writes `logs/latest.log`.
 const NEW_LOG: &str = "2013-09-26";
 
-/// Returns the file to read a version's log from. Before that the location varies, but those
-/// versions also send everything to the error output, which is always saved in the same place.
+/// Returns the path of the log that a version with this release date writes.
+///
+/// Older versions write their log to the error output, which [`ERROR_LOG`] holds.
 pub fn path(server_dir: &Path, released: &str) -> PathBuf {
     server_dir.join(if released < NEW_LOG { ERROR_LOG } else { "logs/latest.log" })
 }
 
+/// The maximum number of lines in a [`LogBuffer`].
 const KEPT_LINES: usize = 3000;
 
-/// The console output of the current run, numbered so readers can ask for only what's new.
+/// The console output of the current run, as numbered lines.
 #[derive(Default)]
 pub struct LogBuffer {
+    /// The most recent lines, oldest first.
     lines: VecDeque<String>,
+    /// The number the next line gets.
     next: u64,
 }
 
 impl LogBuffer {
+    /// Adds a line, and drops the oldest one when the buffer is full.
     pub fn push(&mut self, line: String) {
         self.lines.push_back(line);
         self.next += 1;
@@ -34,12 +41,14 @@ impl LogBuffer {
         }
     }
 
-    /// The number the next line will get.
+    /// Returns the number that the next line will get.
     pub fn next(&self) -> u64 {
         self.next
     }
 
-    /// Returns every line from a number on. Numbers from another run simply return everything.
+    /// Returns the lines with this number and higher.
+    ///
+    /// Returns every line if the number was not reached yet, as it then belongs to a previous run.
     pub fn since(&self, number: u64) -> Vec<String> {
         let first = self.next - self.lines.len() as u64;
         let skip = if number > self.next { 0 } else { number.saturating_sub(first) };
@@ -47,30 +56,42 @@ impl LogBuffer {
     }
 }
 
-/// Follows the server log, skipping whatever a previous run left in it.
-/// The file is replaced each time the server starts.
+/// Reads new lines from the server's log.
+///
+/// The server replaces the file each time it starts. A file that is left from the previous run is
+/// not read.
 pub struct LogFollower {
+    /// The log file to follow.
     path: PathBuf,
+    /// The file as the previous run left it, until a new one replaces it.
     previous: Option<FileId>,
+    /// The position in the file up to which it was read.
     position: u64,
+    /// The start of a line that is not complete yet.
     partial: Vec<u8>,
 }
 
+/// The properties that tell two files at the same path apart.
 #[derive(PartialEq)]
 struct FileId {
+    /// The inode number.
     inode: u64,
+    /// The creation time, if the file system records it.
     created: Option<SystemTime>,
+    /// The size in bytes.
     size: u64,
 }
 
 impl LogFollower {
-    /// Must be called before the server is launched.
+    /// Creates a follower for the next run, which skips the current contents of the file.
+    ///
+    /// This has to happen before the server is launched.
     pub fn new(path: PathBuf) -> Self {
         let previous = file_id(&path);
         Self { path, previous, position: 0, partial: vec![] }
     }
 
-    /// Reads a log that is already there, from the start.
+    /// Creates a follower that reads the existing file from the start.
     pub fn from_start(path: PathBuf) -> Self {
         Self { path, previous: None, position: 0, partial: vec![] }
     }
@@ -90,7 +111,7 @@ impl LogFollower {
             }
         }
         if self.read_new_bytes().is_err() {
-            return vec![]; // not created yet
+            return vec![]; // the file does not exist yet
         }
         let Some(end) = self.partial.iter().rposition(|byte| *byte == b'\n') else {
             return vec![];
@@ -99,10 +120,15 @@ impl LogFollower {
         String::from_utf8_lossy(&complete).lines().map(String::from).collect()
     }
 
+    /// Appends everything written since the last call to `partial`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened or read.
     fn read_new_bytes(&mut self) -> std::io::Result<()> {
         let mut file = File::open(&self.path)?;
         if file.metadata()?.len() < self.position {
-            self.position = 0; // replaced or cleared
+            self.position = 0; // the file was replaced or cleared
             self.partial.clear();
         }
         file.seek(SeekFrom::Start(self.position))?;
@@ -111,6 +137,7 @@ impl LogFollower {
     }
 }
 
+/// Returns the identity of a file, or `None` if it does not exist.
 fn file_id(path: &Path) -> Option<FileId> {
     let metadata = fs::metadata(path).ok()?;
     Some(FileId {

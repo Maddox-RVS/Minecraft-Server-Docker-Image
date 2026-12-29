@@ -1,3 +1,5 @@
+//! The worlds, and what is recorded about them.
+
 pub mod archive;
 pub mod backups;
 pub mod import;
@@ -12,22 +14,29 @@ use serde::{Deserialize, Serialize};
 use crate::provisioner::cfgmaker::JarType;
 use crate::server::{level, properties, state_dir, worlds_dir, write_file};
 
+/// The name of the world that is active when none is selected.
 pub const DEFAULT_WORLD: &str = "world";
-/// Paper versions before 26 keep the Nether and End in folders of their own next to the world.
+/// The suffix of the separate folder that Paper before 26 uses for the Nether and the End, and the
+/// name of the dimension's folder inside it.
 const PARTS: [(&str, &str); 2] = [("_nether", "DIM-1"), ("_the_end", "DIM1")];
 
+/// The kinds of terrain a new world can have.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorldKind {
+    /// The default terrain.
     #[default]
     Normal,
+    /// A flat world.
     Flat,
+    /// Default terrain with larger biomes.
     LargeBiomes,
+    /// Terrain with extreme heights.
     Amplified,
 }
 
 impl WorldKind {
-    /// The kinds a version can generate.
+    /// Returns the kinds that a version with this release date can generate.
     pub fn available(released: &str) -> Vec<WorldKind> {
         let mut kinds = vec![WorldKind::Normal, WorldKind::Flat];
         if released >= "2012-07-25" {
@@ -39,6 +48,7 @@ impl WorldKind {
         kinds
     }
 
+    /// Returns the name to show for this kind.
     pub fn label(self) -> &'static str {
         match self {
             WorldKind::Normal => "Normal",
@@ -48,6 +58,8 @@ impl WorldKind {
         }
     }
 
+    /// Returns the `level-type` value for this kind, in the notation of a version with this release
+    /// date.
     fn property(self, released: &str) -> &'static str {
         let names = released >= "2022-06-07"; // 1.19
         match self {
@@ -63,50 +75,77 @@ impl WorldKind {
     }
 }
 
-/// What a world gets generated with, the first time it starts.
+/// The options for generating a world.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewWorld {
+    /// The name of the world and its folder.
     pub name: String,
+    /// The seed, or an empty string for a random one.
     pub seed: String,
+    /// The kind of terrain.
     pub kind: WorldKind,
+    /// Whether structures such as villages are generated.
     pub structures: bool,
+    /// Whether the world is in hardcore mode.
     pub hardcore: bool,
 }
 
 impl NewWorld {
+    /// Creates the default options for a world with this name.
     pub fn named(name: &str) -> Self {
         Self { name: name.into(), seed: String::new(), kind: WorldKind::Normal, structures: true, hardcore: false }
     }
 }
 
-/// The software a world was last opened with, for versions that don't write it down themselves.
+/// The software that last opened a world.
+///
+/// Versions before 1.9 do not record this in the world itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LastUsed {
+    /// The Minecraft version.
     pub version: String,
+    /// When that version came out.
     pub released: String,
+    /// The kind of server software.
     pub jar_type: JarType,
 }
 
+/// What exists of a world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorldState {
+    /// The world has a folder with a `level.dat`.
     Ready,
-    /// Generated the next time the server starts with it.
+    /// The world has no `level.dat`, and is generated when the server starts with it.
     New,
-    /// The world is gone, but it still has backups.
+    /// The world was deleted, but still has backups.
     OnlyBackups,
 }
 
+/// A world in the list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct World {
+    /// The name of the world.
     pub name: String,
+    /// Whether the server uses this world.
     pub active: bool,
+    /// What exists of the world.
     pub state: WorldState,
+    /// The Minecraft version that last used the world, if it is known.
     pub version: Option<String>,
+    /// Whether the world is in hardcore mode.
     pub hardcore: bool,
+    /// The number of backups, including safety copies.
     pub backups: usize,
 }
 
-/// Names become folder names, and 1.2.5 needs them free in the server's own folder too.
+/// Checks that a name is allowed for a world.
+///
+/// Names of folders that the server uses are reserved, because 1.2.5 needs a link with the world's
+/// name in the server folder.
+///
+/// # Errors
+///
+/// Returns an error that describes the first rule the name breaks.
 pub fn check_name(name: &str) -> Result<()> {
     const TAKEN: [&str; 12] = [
         "logs", "plugins", "mods", "config", "cache", "libraries", "versions", "worlds", "crash-reports", "debug",
@@ -130,21 +169,38 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns the active world's name according to `server.properties`.
 pub fn active_name(properties: &[(String, String)]) -> String {
     properties::get(properties, "level-name").filter(|name| !name.is_empty()).unwrap_or(DEFAULT_WORLD).into()
 }
 
+/// Returns whether a world has a `level.dat`.
+///
+/// # Errors
+///
+/// Returns an error if `HOME` is not set.
 pub fn exists(name: &str) -> Result<bool> {
     Ok(worlds_dir()?.join(name).join("level.dat").is_file())
 }
 
-/// The folders that make up a world: its own, and its Nether and End if they're separate.
+/// Returns the existing folders of a world: its own, and the separate ones of its dimensions.
+///
+/// # Errors
+///
+/// Returns an error if `HOME` is not set.
 pub fn folders(name: &str) -> Result<Vec<PathBuf>> {
     let worlds = worlds_dir()?;
     let names = std::iter::once(name.to_string()).chain(PARTS.iter().map(|(suffix, _)| format!("{name}{suffix}")));
     Ok(names.map(|name| worlds.join(name)).filter(|path| path.is_dir()).collect())
 }
 
+/// Lists every world: generated ones, new ones, and deleted ones that still have backups.
+///
+/// The active world comes first and deleted ones come last.
+///
+/// # Errors
+///
+/// Returns an error if `HOME` is not set.
 pub fn list(active: &str) -> Result<Vec<World>> {
     let names = folder_names(&worlds_dir()?);
     let is_part = |name: &str| {
@@ -180,6 +236,7 @@ pub fn list(active: &str) -> Result<Vec<World>> {
     Ok(worlds)
 }
 
+/// Returns the sorted names of everything in a folder that is not hidden.
 fn folder_names(dir: &Path) -> Vec<String> {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
     let mut names: Vec<String> = entries
@@ -190,31 +247,57 @@ fn folder_names(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Returns the folder with the options of worlds that are not generated yet.
+///
+/// # Errors
+///
+/// Returns an error if `HOME` is not set.
 fn new_worlds_dir() -> Result<PathBuf> {
     Ok(state_dir()?.join("new-worlds"))
 }
 
+/// Returns the path of the options of a world that is not generated yet.
+///
+/// # Errors
+///
+/// Returns an error if `HOME` is not set.
 fn new_world_path(name: &str) -> Result<PathBuf> {
     Ok(new_worlds_dir()?.join(format!("{name}.toml")))
 }
 
+/// Returns the options of a world that is not generated yet.
 fn new_world(name: &str) -> Option<NewWorld> {
     toml::from_str(&fs::read_to_string(new_world_path(name).ok()?).ok()?).ok()
 }
 
+/// Returns the path of the record of what a world was last opened with.
+///
+/// # Errors
+///
+/// Returns an error if `HOME` is not set.
 fn last_used_path(name: &str) -> Result<PathBuf> {
     Ok(state_dir()?.join("last-used").join(format!("{name}.toml")))
 }
 
+/// Returns what a world was last opened with, if that is recorded.
 pub fn last_used(name: &str) -> Option<LastUsed> {
     toml::from_str(&fs::read_to_string(last_used_path(name).ok()?).ok()?).ok()
 }
 
+/// Records what a world was opened with.
+///
+/// # Errors
+///
+/// Returns an error if the record cannot be written.
 pub fn set_last_used(name: &str, used: &LastUsed) -> Result<()> {
     write_file(&last_used_path(name)?, &toml::to_string(used)?)
 }
 
-/// Whether a name is free, ignoring case because some computers do too.
+/// Returns whether no world or backup uses a name, ignoring case.
+///
+/// # Errors
+///
+/// Returns an error if `HOME` is not set.
 pub fn is_free(name: &str) -> Result<bool> {
     let same = |other: &String| other.trim_end_matches(".toml").eq_ignore_ascii_case(name);
     Ok(!folder_names(&worlds_dir()?).iter().any(same)
@@ -222,6 +305,12 @@ pub fn is_free(name: &str) -> Result<bool> {
         && !folder_names(&crate::server::backups_dir()?).iter().any(same))
 }
 
+/// Saves the options of a new world, which is generated the first time the server starts with it.
+///
+/// # Errors
+///
+/// Returns an error if the name is not allowed or taken, the seed is longer than 100 characters, or
+/// the options cannot be written.
 pub fn create(world: &NewWorld) -> Result<()> {
     check_name(&world.name)?;
     ensure!(is_free(&world.name)?, "there already is a world named \"{}\", or backups of one", world.name);
@@ -229,6 +318,11 @@ pub fn create(world: &NewWorld) -> Result<()> {
     write_file(&new_world_path(&world.name)?, &toml::to_string(world)?)
 }
 
+/// Renames a world's folders, backups and records.
+///
+/// # Errors
+///
+/// Returns an error if the new name is not allowed or taken, or a file cannot be renamed.
 pub fn rename(from: &str, to: &str) -> Result<()> {
     check_name(to)?;
     let only_case = from.eq_ignore_ascii_case(to) && from != to;
@@ -252,10 +346,16 @@ pub fn rename(from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-/// Deletes a world but keeps its backups.
+/// Deletes a world and keeps its backups.
+///
+/// If the world is `active`, a new world with the same name takes its place.
+///
+/// # Errors
+///
+/// Returns an error if there is no such world or a folder cannot be moved.
 pub fn delete(name: &str, active: bool) -> Result<()> {
     ensure!(check_name(name).is_ok() || folders(name)?.iter().any(|path| path.is_dir()), "there is no such world");
-    // Moved out of the way first, so a half-deleted world never shows up in the list
+    // Moving the folders first keeps a partly deleted world out of the list
     let staging = archive::new_staging("delete")?;
     for folder in folders(name)? {
         let target = staging.join(folder.file_name().unwrap_or_default());
@@ -266,13 +366,19 @@ pub fn delete(name: &str, active: bool) -> Result<()> {
         fs::remove_file(path).ok();
     }
     if active {
-        // Starting over gives a fresh world, not one with the previous world's seed
+        // Default options replace the previous world's seed, which server.properties still has
         write_file(&new_world_path(name)?, &toml::to_string(&NewWorld::named(name))?)?;
     }
     Ok(())
 }
 
-/// Moves a finished import or restored backup into the worlds folder, replacing what's there.
+/// Moves a checked world into the worlds folder, and replaces the world with that name.
+///
+/// If the new world cannot be moved into place, the previous one is put back.
+///
+/// # Errors
+///
+/// Returns an error if a folder cannot be moved.
 pub fn install(layout: &import::Layout, name: &str) -> Result<()> {
     let worlds = worlds_dir()?;
     fs::create_dir_all(&worlds)?;
@@ -298,7 +404,13 @@ pub fn install(layout: &import::Layout, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Gets the active world ready, and returns the options it needs in server.properties.
+/// Prepares a world for a start, and returns the options it needs in `server.properties`.
+///
+/// The folders that Paper creates are converted for the other jar types.
+///
+/// # Errors
+///
+/// Returns an error if the world cannot be converted or its `level.dat` cannot be read.
 pub fn prepare(name: &str, jar_type: JarType, released: &str) -> Result<Vec<(&'static str, String)>> {
     let folder = worlds_dir()?.join(name);
     if exists(name)? {
@@ -320,8 +432,13 @@ pub fn prepare(name: &str, jar_type: JarType, released: &str) -> Result<Vec<(&'s
     ])
 }
 
-/// Vanilla and Fabric look for the Nether and End inside the world, so put them back there.
-/// Paper does the opposite by itself.
+/// Moves separate folders of the Nether and the End into the world, where Vanilla and Fabric look.
+///
+/// A dimension with terrain in both places is left as it is.
+///
+/// # Errors
+///
+/// Returns an error if a dimension cannot be moved.
 pub fn join_dimensions(world: &Path) -> Result<()> {
     for (suffix, dimension) in PARTS {
         let mut part = world.as_os_str().to_os_string();
@@ -333,7 +450,7 @@ pub fn join_dimensions(world: &Path) -> Result<()> {
         }
         if to.exists() {
             if has_chunks(&to) {
-                continue; // both were used, leave them for the user to sort out
+                continue; // both contain terrain, and neither can be discarded
             }
             fs::remove_dir_all(&to)?;
         }
@@ -343,22 +460,30 @@ pub fn join_dimensions(world: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Since version 26, Paper gives every dimension its own copy of what others keep once per world.
-/// Without the seed among them, vanilla doesn't even start.
+/// The settings that Paper keeps per dimension since version 26, and other servers once per world.
 const SHARED: [&str; 6] = [
     "world_gen_settings.dat", "game_rules.dat", "scheduled_events.dat", "weather.dat", "wandering_trader.dat",
     "world_clocks.dat",
 ];
+/// The folder with a world's or dimension's settings, relative to that world or dimension.
 const DATA: &str = "data/minecraft";
+/// The folder of the Overworld since version 26, relative to the world.
 const OVERWORLD: &str = "dimensions/minecraft/overworld";
 
-/// Moves those settings back to where vanilla and Fabric look. Paper does the opposite by itself.
+/// Moves the settings of the Overworld to where Vanilla and Fabric look, and deletes the copies of
+/// the other dimensions.
+///
+/// Nothing happens if the world does not have separate settings.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be moved.
 fn share_settings(world: &Path) -> Result<()> {
     if !has_split_settings(world) {
         return Ok(());
     }
     fs::create_dir_all(world.join(DATA))?;
-    // The seed goes last, so if this gets interrupted the next start picks it up again
+    // `has_split_settings` looks for the first file, so an interrupted move is resumed
     for file in SHARED.iter().rev() {
         for other in ["the_nether", "the_end"] {
             fs::remove_file(world.join("dimensions/minecraft").join(other).join(DATA).join(file)).ok();
@@ -373,7 +498,10 @@ fn share_settings(world: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The same for a download, given the names in it: where a file belongs, or `None` to leave it out.
+/// Returns the name a file gets in a download, where the settings are moved like in
+/// [`share_settings`].
+///
+/// Returns `None` for files to leave out.
 pub fn shared_name(name: &str, world: &str) -> Option<String> {
     let Some((place, file)) = name.rsplit_once('/').filter(|(_, file)| SHARED.contains(file)) else {
         return Some(name.into());
@@ -386,12 +514,12 @@ pub fn shared_name(name: &str, world: &str) -> Option<String> {
     (!copy).then(|| name.into())
 }
 
-/// Whether a world's settings are the way Paper keeps them.
+/// Returns whether a world keeps its settings per dimension, as Paper does since version 26.
 pub fn has_split_settings(world: &Path) -> bool {
     world.join(OVERWORLD).join(DATA).join(SHARED[0]).is_file()
 }
 
-/// Whether a world is laid out the way only Paper does it.
+/// Returns whether a world has folders that only Paper creates.
 pub fn looks_like_paper(name: &str) -> bool {
     worlds_dir().is_ok_and(|dir| {
         has_split_settings(&dir.join(name))
@@ -399,11 +527,18 @@ pub fn looks_like_paper(name: &str) -> bool {
     })
 }
 
+/// Returns whether a dimension's folder contains region files.
 fn has_chunks(dimension: &Path) -> bool {
     fs::read_dir(dimension.join("region")).is_ok_and(|mut files| files.next().is_some())
 }
 
-/// 1.2.5 can't be told where worlds are kept, so give it a link that leads there.
+/// Creates a link to the world in the server folder for 1.2.5, which cannot use another folder.
+///
+/// For newer versions, an existing link is removed.
+///
+/// # Errors
+///
+/// Returns an error if something else has the link's name, or a file cannot be created or removed.
 pub fn link_for_old_versions(server_dir: &Path, name: &str, released: &str) -> Result<()> {
     let link = server_dir.join(name);
     let is_link = link.is_symlink();

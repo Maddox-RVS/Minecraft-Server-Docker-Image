@@ -1,3 +1,5 @@
+//! Drawing the tabs.
+
 use std::collections::VecDeque;
 
 use ratatui::Frame;
@@ -17,8 +19,11 @@ use crate::server::players::List;
 use crate::worlds::WorldState;
 use crate::worlds::archive::{RESERVED_SPACE, size_text};
 
+/// The minimum number of columns the TUI needs.
 const MIN_WIDTH: u16 = 64;
+/// The minimum number of rows the TUI needs.
 const MIN_HEIGHT: u16 = 20;
+/// The phrases that can appear next to the title.
 const SPLASHES: [&str; 6] = [
     "Freshly mined!",
     "Creeper-proof console!",
@@ -28,6 +33,7 @@ const SPLASHES: [&str; 6] = [
     "Punch trees, not servers!",
 ];
 
+/// Draws the whole screen and records its clickable areas in [`App::targets`].
 pub fn draw(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let buffer = frame.buffer_mut();
@@ -70,7 +76,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         Tab::Diagnostics => draw_diagnostics(app, buffer, main, gap),
     }
 
-    // Popups are taken out while they draw, as they need the rest of the app
+    // A popup borrows the app while it draws, so it cannot stay inside the app
     let popups = std::mem::take(&mut app.popups);
     if let Some(popup) = popups.last() {
         popup.draw(app, buffer, body);
@@ -80,6 +86,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     draw_footer(app, buffer, footer);
 }
 
+/// Draws the list of tabs.
 fn draw_sidebar(app: &mut App, buffer: &mut Buffer, area: Rect) {
     fill(buffer, area, PANEL_DARK);
     let jar_type = tabs::jar_type(app);
@@ -101,7 +108,7 @@ fn draw_sidebar(app: &mut App, buffer: &mut Buffer, area: Rect) {
     }
 }
 
-/// Explains why nothing's changing, or how something ended.
+/// Draws the notification, or a warning while the service cannot be reached.
 fn draw_toast(app: &App, buffer: &mut Buffer, area: Rect) {
     let lost = app.lost.as_ref().filter(|_| app.loaded).map(|_| "Lost the connection to the server manager, trying again".to_string());
     let (tone, message) = match (&lost, &app.toast) {
@@ -122,6 +129,7 @@ fn draw_toast(app: &App, buffer: &mut Buffer, area: Rect) {
     }
 }
 
+/// Draws the available keys and the job in progress.
 fn draw_footer(app: &App, buffer: &mut Buffer, area: Rect) {
     fill(buffer, area, PANEL_DARK);
     let keys: &[(&str, &str)] = match (app.popups.last(), app.tab) {
@@ -135,7 +143,7 @@ fn draw_footer(app: &App, buffer: &mut Buffer, area: Rect) {
         x = text(buffer, x, area.y, area.right().saturating_sub(x), key, GRASS_LIGHT, true);
         x = text(buffer, x + 1, area.y, area.right().saturating_sub(x + 1), action, MUTED, false) + 3;
     }
-    // Whatever's going on stays visible in every tab
+    // The job in progress is visible in every tab
     let job = app.snapshot.side_job.as_ref().or(app.snapshot.main_job.as_ref());
     let status = match job {
         Some(job) => {
@@ -151,28 +159,33 @@ fn draw_footer(app: &App, buffer: &mut Buffer, area: Rect) {
     }
 }
 
+/// Returns whether an item is focused and no popup covers it.
 fn is_focused(app: &App, act: &Act) -> bool {
     app.popups.is_empty() && app.focused().as_ref() == Some(act)
 }
 
+/// Returns the position of an item in the open tab.
 fn index_of(app: &App, act: &Act) -> usize {
     tabs::items(app).iter().position(|item| item == act).unwrap_or(0)
 }
 
-/// A button for one of the tab's items.
+/// Draws a button for one of the tab's items, and makes it clickable.
 fn item_button(app: &mut App, buffer: &mut Buffer, area: Rect, label: &str, surface: Surface, act: Act) {
     button(buffer, area, label, surface, is_focused(app, &act));
     app.targets.push((area, Target::Item(index_of(app, &act))));
 }
 
-/// One line of a list: something to select, or a heading between them.
+/// A line of a list.
 enum Line {
+    /// An item that can be selected.
     Item(Act),
+    /// A heading.
     Heading(String),
+    /// An empty line.
     Gap,
 }
 
-/// Draws the part of a list around the focused line, and lets the caller fill in each one.
+/// Draws the part of a list around the focused line. `draw` fills in the row of an item.
 fn draw_list(app: &mut App, buffer: &mut Buffer, area: Rect, lines: &[Line], draw: impl Fn(&mut App, &mut Buffer, Rect, &Act, bool)) {
     let height = usize::from(area.height);
     if height == 0 {
@@ -182,7 +195,7 @@ fn draw_list(app: &mut App, buffer: &mut Buffer, area: Rect, lines: &[Line], dra
     let position = lines.iter().position(|line| matches!(line, Line::Item(act) if Some(act) == focused.as_ref()));
     let scroll = &mut app.scroll[app.tab as usize];
     match position {
-        // Headings above the first item stay in view with it
+        // Keeps the headings above the first item in view
         Some(position) if !lines[..position].iter().any(|line| matches!(line, Line::Item(_))) => *scroll = 0,
         Some(position) => *scroll = (*scroll).clamp((position + 1).saturating_sub(height), position),
         None => *scroll = 0,
@@ -212,13 +225,14 @@ fn draw_list(app: &mut App, buffer: &mut Buffer, area: Rect, lines: &[Line], dra
     scrollbar(buffer, area, first, lines.len());
 }
 
-/// The space for rows inside a panel, which reach closer to its edges than text does.
+/// Returns the space for rows inside a panel, which is wider than the space for text.
 fn row_area(panel: Rect) -> Rect {
     Rect::new(panel.x - 2, panel.y, panel.width + 4, panel.height)
 }
 
 // ---- Server ----
 
+/// Draws the Server tab.
 fn draw_server(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     let [status, power, version, activity] =
         Layout::vertical([Constraint::Length(6), Constraint::Length(3), Constraint::Length(4), Constraint::Min(0)])
@@ -266,6 +280,7 @@ fn draw_server(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     draw_activity(app, buffer, activity);
 }
 
+/// Draws the panel with the state of the server.
 fn draw_status(app: &App, buffer: &mut Buffer, area: Rect) {
     let inner = panel(buffer, area, "Status");
     let snapshot = &app.snapshot;
@@ -282,7 +297,7 @@ fn draw_status(app: &App, buffer: &mut Buffer, area: Rect) {
     let x = text(buffer, inner.x, inner.y, 2, icon, color, true);
     text(buffer, x + 1, inner.y, 20, name, color, true);
 
-    // While running, show what's actually running rather than what's selected
+    // A running server can differ from the selected settings
     let selected = snapshot.config.as_ref().map(|config| &config.server);
     let half = inner.width / 2 - 1;
     if let Some(server) = snapshot.launched.as_ref().filter(|_| phase != Phase::Stopped).or(selected) {
@@ -332,6 +347,7 @@ fn draw_status(app: &App, buffer: &mut Buffer, area: Rect) {
     text(buffer, value_x, inner.y + 3, width, &memory, TEXT, false);
 }
 
+/// Draws the most recent events and the progress of the current job.
 fn draw_activity(app: &App, buffer: &mut Buffer, area: Rect) {
     if area.height < 3 {
         return;
@@ -361,7 +377,7 @@ fn draw_activity(app: &App, buffer: &mut Buffer, area: Rect) {
             break;
         }
     }
-    // The newest line stays visible at the bottom when there isn't room for everything
+    // The lines are in reverse order, so this drops the oldest ones
     lines.truncate(rows);
     for (row, (color, line)) in lines.iter().rev().enumerate() {
         text(buffer, inner.x, inner.y + row as u16, inner.width, line, *color, false);
@@ -379,7 +395,7 @@ fn draw_activity(app: &App, buffer: &mut Buffer, area: Rect) {
         match job.progress {
             Some(progress) => bar(buffer, inner.x, y, width, progress, XP, XP_EMPTY),
             None => {
-                // Unknown length: a glowing patch travels along the bar
+                // Without a known length, a lit patch moves along the bar
                 bar(buffer, inner.x, y, width, 0.0, XP, XP_EMPTY);
                 let head = (app.tick * 2 % (width as usize + 10)) as u16;
                 for column in head.saturating_sub(10)..head.min(width) {
@@ -393,6 +409,7 @@ fn draw_activity(app: &App, buffer: &mut Buffer, area: Rect) {
 
 // ---- Console ----
 
+/// Draws the Console tab.
 fn draw_console(app: &App, buffer: &mut Buffer, area: Rect) {
     let [output, input] = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(area);
     let inner = panel(buffer, output, "Console");
@@ -402,7 +419,7 @@ fn draw_console(app: &App, buffer: &mut Buffer, area: Rect) {
     if console.lines.is_empty() {
         text(buffer, inner.x, inner.y, inner.width, "The server's output shows up here", FAINT, false);
     }
-    // Scrolling stops once the oldest line is at the top
+    // Scrolling ends with the oldest line at the top
     let scroll = console.scroll.min(console.lines.len().saturating_sub(rows));
     let mut lines: Vec<(Color, String)> = vec![];
     for line in console.lines.iter().rev().skip(scroll) {
@@ -438,6 +455,7 @@ fn draw_console(app: &App, buffer: &mut Buffer, area: Rect) {
     }
 }
 
+/// Returns the color for a log line: red for errors, gold for warnings, and `normal` otherwise.
 fn log_color(line: &str, normal: Color) -> Color {
     let start: String = line.chars().take(60).collect();
     match () {
@@ -447,12 +465,12 @@ fn log_color(line: &str, normal: Color) -> Color {
     }
 }
 
-/// Drops the `[12:00:00] [Server thread/INFO]: ` part of routine log lines.
+/// Returns a log line without its time and source, if it is an ordinary message.
 fn short_log(line: &str) -> &str {
     line.split_once("INFO]: ").or_else(|| line.split_once("[INFO] ")).map_or(line, |(_, message)| message)
 }
 
-/// Leaves out terminal colors and Minecraft's own color codes.
+/// Removes terminal colors, Minecraft's color codes and control characters.
 fn clean(line: &str) -> String {
     let mut text = String::new();
     let mut characters = line.chars().peekable();
@@ -474,6 +492,7 @@ fn clean(line: &str) -> String {
 
 // ---- Players ----
 
+/// Draws the Players tab.
 fn draw_players(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     let [top, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).spacing(gap).areas(area);
     let [whitelist, add] = Layout::horizontal([Constraint::Fill(1); 2]).spacing(1).areas(top);
@@ -525,6 +544,7 @@ fn draw_players(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
 
 // ---- Worlds ----
 
+/// Draws the Worlds tab.
 fn draw_worlds(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     let downloads = !app.snapshot.downloads.is_empty();
     let [top, list, ready] =
@@ -569,7 +589,7 @@ fn draw_worlds(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     draw_downloads(app, buffer, ready);
 }
 
-/// Where to get what was prepared, and how long it stays.
+/// Draws the files that are ready to download, their address and the time until they are deleted.
 fn draw_downloads(app: &App, buffer: &mut Buffer, area: Rect) {
     if area.height < 3 {
         return;
@@ -586,6 +606,7 @@ fn draw_downloads(app: &App, buffer: &mut Buffer, area: Rect) {
 
 // ---- Backups ----
 
+/// Draws the Backups tab.
 fn draw_backups(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     let downloads = !app.snapshot.downloads.is_empty();
     let [top, options, list, ready] = Layout::vertical([
@@ -602,7 +623,7 @@ fn draw_backups(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     let rows = row_area(inner);
     let lines = [Line::Item(Act::BackupTimer), Line::Item(Act::BackupKeep)];
     let (every, keep) = app.snapshot.config.as_ref().map_or((0, 2), |config| (config.backups.every, config.backups.keep));
-    // These rows aren't the scrolling list, so they keep their own position
+    // The scroll position belongs to the list of backups, not to these two rows
     let scroll = app.scroll[app.tab as usize];
     draw_list(app, buffer, Rect::new(rows.x, rows.y, rows.width, 2), &lines, |app, buffer, line, act, focused| {
         let (label, value) = match act {
@@ -646,6 +667,7 @@ fn draw_backups(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
 
 // ---- Plugins and mods ----
 
+/// Draws the Plugins or Mods tab.
 fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     let jar_type = tabs::jar_type(app);
     let Some(folder) = addons::folder(jar_type) else {
@@ -679,6 +701,7 @@ fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
 
 // ---- Settings ----
 
+/// Draws the Settings tab.
 fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
     let inner = panel(buffer, area, "Settings");
     if app.snapshot.restart_needed {
@@ -728,6 +751,7 @@ fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
 
 // ---- Diagnostics ----
 
+/// Draws the Diagnostics tab.
 fn draw_diagnostics(app: &App, buffer: &mut Buffer, area: Rect, gap: u16) {
     let stats = &app.snapshot.stats;
     let core_columns: u16 = if area.width >= 90 { 4 } else { 2 };
@@ -758,7 +782,7 @@ fn draw_diagnostics(app: &App, buffer: &mut Buffer, area: Rect, gap: u16) {
     let inner = panel(buffer, cores, "Cores");
     let width = inner.width / core_columns;
     let shown = usize::from(core_columns * core_rows);
-    // With more cores than there's room for, the busiest ones matter most
+    // If there is not enough room for every core, only the busiest ones are shown
     let mut order: Vec<usize> = (0..stats.cores.len()).collect();
     if order.len() > shown {
         order.sort_by(|a, b| stats.cores[*b].total_cmp(&stats.cores[*a]));
@@ -819,6 +843,9 @@ fn draw_diagnostics(app: &App, buffer: &mut Buffer, area: Rect, gap: u16) {
     }
 }
 
+/// Draws a panel with a graph. `top` is the label of the highest value.
+///
+/// See [`graph`] for `values` and `share`.
 fn draw_graph(buffer: &mut Buffer, area: Rect, title: &str, values: &[f64], share: &[f64], top: &str) {
     let inner = panel(buffer, area, title);
     let axis = top.chars().count() as u16;
@@ -832,10 +859,12 @@ fn draw_graph(buffer: &mut Buffer, area: Rect, title: &str, values: &[f64], shar
     text_right(buffer, area.right() - 2, area.bottom() - 1, " 5 min ", FAINT, false);
 }
 
+/// Formats a number of bytes in units of 2^30 bytes.
 fn gibibytes(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
 }
 
+/// Formats a number of minutes as minutes, hours or days.
 fn period(minutes: u64) -> String {
     let (count, unit) = match minutes {
         0..60 => (minutes, "minute"),
@@ -845,6 +874,7 @@ fn period(minutes: u64) -> String {
     format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
+/// Formats a number of seconds with its two largest units.
 fn duration(seconds: u64) -> String {
     match (seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60) {
         (0, 0, 0) => format!("{seconds}s"),

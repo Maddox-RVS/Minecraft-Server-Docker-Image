@@ -1,4 +1,6 @@
-//! Each world has its own folder of ordinary zip files, named after the time they were made.
+//! The backups of each world.
+//!
+//! Every world has a folder of zip files, which are named after the time they were made.
 
 use std::fs;
 use std::path::PathBuf;
@@ -13,18 +15,23 @@ use super::archive;
 use super::import;
 use crate::server::backups_dir;
 
+/// The format of the time in a backup's file name.
 const TIME_FORMAT: &str = "%Y-%m-%d_%H-%M-%S";
+/// The length of a time in [`TIME_FORMAT`].
 const TIME_LENGTH: usize = 19;
-/// Safety copies don't count toward the user's limit, but they can't pile up forever either.
+/// The number of safety copies to keep per world, in addition to the normal backups.
 const KEPT_COPIES: usize = 3;
 
+/// A stored backup.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Backup {
+    /// The name of the file.
     pub file: String,
-    /// The time it was made, ready to show.
+    /// The time the backup was made, formatted for display.
     pub time: String,
+    /// The size in bytes.
     pub size: u64,
-    /// Why a safety copy was made, `None` for a normal backup.
+    /// Why a safety copy was made, or `None` for a normal backup.
     pub reason: Option<String>,
 }
 
@@ -45,6 +52,9 @@ pub fn list(world: &str) -> Vec<Backup> {
     backups
 }
 
+/// Splits a backup's file name into the time to show and the reason.
+///
+/// Returns `None` for files that are not backups.
 fn parse_name(file: &str) -> Option<(String, Option<String>)> {
     let name = file.strip_suffix(".zip")?;
     let time = DateTime::strptime(TIME_FORMAT, name.get(..TIME_LENGTH)?).ok()?;
@@ -55,13 +65,23 @@ fn parse_name(file: &str) -> Option<(String, Option<String>)> {
     Some((time.strftime("%a %b %-d %Y, %-I:%M %p").to_string(), reason))
 }
 
-/// Finds a backup file by name, refusing anything that isn't one.
+/// Returns the path of a backup.
+///
+/// Only names of existing backups are accepted.
+///
+/// # Errors
+///
+/// Returns an error if the world has no such backup.
 pub fn path(world: &str, file: &str) -> Result<PathBuf> {
     ensure!(list(world).iter().any(|backup| backup.file == file), "that backup doesn't exist anymore");
     Ok(backups_dir()?.join(world).join(file))
 }
 
-/// Picks the file for a new backup. A reason marks it as a safety copy.
+/// Returns the path for a new backup. A `reason` marks it as a safety copy.
+///
+/// # Errors
+///
+/// Returns an error if the world's backup folder cannot be created.
 pub fn new_path(world: &str, reason: Option<&str>) -> Result<PathBuf> {
     let dir = backups_dir()?.join(world);
     fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
@@ -69,21 +89,28 @@ pub fn new_path(world: &str, reason: Option<&str>) -> Result<PathBuf> {
     Ok(dir.join(format!("{}{suffix}.zip", next_time(ZonedDateTime::now().datetime(), &list(world)).strftime(TIME_FORMAT))))
 }
 
-/// Names decide which backups are the oldest, so a new one always comes after the others, even when
-/// the clock was set back.
+/// Returns the time for the name of a new backup.
+///
+/// This is `now`, or one second after the newest backup if that is later. Sorting by name then
+/// always matches the order in which backups were made.
 fn next_time(now: DateTime, backups: &[Backup]) -> DateTime {
     let newest = backups.first().and_then(|backup| DateTime::strptime(TIME_FORMAT, backup.file.get(..TIME_LENGTH)?).ok());
     let after = newest.and_then(|newest| newest.checked_add(jiff::Span::new().seconds(1)).ok());
     after.map_or(now, |after| after.max(now))
 }
 
-/// When the newest safety copy with this reason was made.
+/// Returns when the newest safety copy with this reason was made.
 pub fn last_copy(world: &str, reason: &str) -> Option<SystemTime> {
     let copy = list(world).into_iter().find(|backup| backup.reason.as_deref() == Some(reason))?;
     fs::metadata(backups_dir().ok()?.join(world).join(copy.file)).ok()?.modified().ok()
 }
 
-/// Deletes the oldest backups beyond the limit. Only called once a new one is safely stored.
+/// Deletes the oldest backups beyond the `keep` newest ones, and the oldest safety copies beyond
+/// [`KEPT_COPIES`].
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be deleted.
 pub fn prune(world: &str, keep: usize) -> Result<()> {
     let dir = backups_dir()?.join(world);
     let (normal, copies): (Vec<Backup>, Vec<Backup>) = list(world).into_iter().partition(|backup| backup.reason.is_none());
@@ -93,22 +120,36 @@ pub fn prune(world: &str, keep: usize) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a backup, and the world's backup folder once it is empty.
+///
+/// # Errors
+///
+/// Returns an error if the backup does not exist or cannot be deleted.
 pub fn delete(world: &str, file: &str) -> Result<()> {
     fs::remove_file(path(world, file)?).context("could not delete the backup")?;
-    fs::remove_dir(backups_dir()?.join(world)).ok(); // only works once it's empty
+    fs::remove_dir(backups_dir()?.join(world)).ok(); // this fails while there are other backups, which is fine
     Ok(())
 }
 
+/// Deletes every backup of a world.
+///
+/// # Errors
+///
+/// Returns an error if a backup cannot be deleted.
 pub fn delete_all(world: &str) -> Result<()> {
     list(world).iter().try_for_each(|backup| delete(world, &backup.file))
 }
 
-/// Unpacks and checks a backup, ready to be moved into place.
+/// Unpacks and checks a backup, so that it can be moved into place.
+///
+/// # Errors
+///
+/// Returns an error if the backup does not exist or [`import::check`] refuses it.
 pub fn unpack(world: &str, file: &str, progress: impl FnMut(u64, u64)) -> Result<import::Checked> {
     import::check(&path(world, file)?, progress)
 }
 
-/// Removes what a crash or power cut left behind.
+/// Deletes unfinished backups that an interruption left behind.
 pub fn clean_unfinished() {
     let Ok(dir) = backups_dir() else { return };
     let worlds = fs::read_dir(dir).into_iter().flatten().flatten();
@@ -119,11 +160,19 @@ pub fn clean_unfinished() {
     }
 }
 
-/// Free space needed to back up something: a copy of it, then a zip that's at most about as big.
+/// Returns the space needed to back up a world of this size.
+///
+/// The zip file takes at most about as much space as the world. If the world is `copied` first,
+/// that takes the same amount again.
 pub fn space_needed(size: u64, copied: bool) -> u64 {
     if copied { size.saturating_mul(2) } else { size }
 }
 
+/// Checks that there is room for a backup of a world with this size.
+///
+/// # Errors
+///
+/// Returns an error if there is too little disk space.
 pub fn ensure_space(size: u64, copied: bool) -> Result<()> {
     archive::ensure_space(&backups_dir()?, space_needed(size, copied))
 }
