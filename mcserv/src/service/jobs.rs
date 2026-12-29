@@ -1,0 +1,894 @@
+//! Work that takes a while. There's one slot for work the server has to wait for, and one for work
+//! that can go on beside it, so two logins can never do conflicting things at once.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+
+use super::{Checked, Service, monitor};
+use crate::addons;
+use crate::protocol::{Job, Phase, Review, Tone, UploadKind};
+use crate::provisioner::cfgmaker::{self, Config, JarType, ServerConfig};
+use crate::provisioner::jarinstaller::{self, InstalledJar};
+use crate::provisioner::{find_download, paper};
+use crate::server::log::{self, LogFollower};
+use crate::server::{java, log4shell, properties, server_dir, session, state_dir, transfer_dir, write_file};
+use crate::worlds::{self, LastUsed, archive, backups, import};
+
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(120);
+const SAVE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a backup waits for the server to stop writing.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Needs {
+    /// Starting, stopping, and anything else that involves the running server.
+    Main,
+    /// Can go on while the server starts, stops or runs.
+    Side,
+    Both,
+}
+
+/// A job that's going on. Its slots are free again once this is dropped.
+pub struct Running<'a> {
+    service: &'a Service,
+    needs: Cell<Needs>,
+}
+
+impl Running<'_> {
+    fn update(&self, change: impl Fn(&mut Job)) {
+        let mut state = self.service.state();
+        let slot = if self.needs.get() == Needs::Side { &mut state.side_job } else { &mut state.main_job };
+        slot.iter_mut().for_each(change);
+    }
+
+    fn step(&self, detail: impl Into<String>) {
+        let detail = detail.into();
+        self.update(|job| {
+            job.detail = detail.clone();
+            job.progress = None;
+        });
+    }
+
+    fn progress(&self, done: u64, total: u64) {
+        let detail = match total {
+            0 => archive::size_text(done),
+            _ => format!("{} / {}", archive::size_text(done), archive::size_text(total)),
+        };
+        let progress = (total > 0).then(|| (done as f64 / total as f64).min(1.0));
+        self.update(|job| {
+            job.detail = detail.clone();
+            job.progress = progress;
+        });
+    }
+
+    /// Lets the server be started and stopped again while the rest of the job goes on.
+    fn free_server(&self) {
+        if self.needs.get() == Needs::Both {
+            self.service.state().main_job = None;
+            self.needs.set(Needs::Side);
+        }
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let mut state = self.service.state();
+        if self.needs.get() != Needs::Side {
+            state.main_job = None;
+        }
+        if self.needs.get() != Needs::Main {
+            state.side_job = None;
+        }
+    }
+}
+
+impl Service {
+    /// Takes the slots a job needs, or explains what's in the way.
+    pub fn claim(&self, title: &str, needs: Needs) -> Result<Running<'_>> {
+        let mut state = self.state();
+        let main = state.main_job.as_ref().filter(|_| needs != Needs::Side);
+        let side = state.side_job.as_ref().filter(|_| needs != Needs::Main);
+        if let Some(job) = main.or(side) {
+            bail!("wait until this is done first: {}", job.title);
+        }
+        let job = Job { title: title.into(), ..Default::default() };
+        if needs != Needs::Side {
+            state.main_job = Some(job.clone());
+        }
+        if needs != Needs::Main {
+            state.side_job = Some(job);
+        }
+        Ok(Running { service: self, needs: Cell::new(needs) })
+    }
+
+    /// Runs a job on its own thread. What it returns, or why it failed, is shown to everyone.
+    fn spawn(
+        self: &Arc<Self>,
+        title: &str,
+        needs: Needs,
+        work: impl FnOnce(&Service, &Running) -> Result<String> + Send + 'static,
+    ) -> Result<()> {
+        // Claimed right away, so whoever asked hears about it if something is in the way
+        std::mem::forget(self.claim(title, needs)?);
+        let service = self.clone();
+        thread::spawn(move || {
+            let job = Running { service: &service, needs: Cell::new(needs) };
+            let result = catch_unwind(AssertUnwindSafe(|| work(&service, &job)))
+                .unwrap_or_else(|_| Err(anyhow!("something unexpected went wrong, see \"docker compose logs\"")));
+            monitor::refresh(&service);
+            match result {
+                Ok(message) if message.is_empty() => {}
+                Ok(message) => service.say(Tone::Good, message),
+                Err(error) => service.say(Tone::Bad, format!("{error:#}")),
+            }
+            drop(job);
+        });
+        Ok(())
+    }
+
+    // ---- Starting and stopping ----
+
+    /// `automatic` starts follow a crash or reboot, and count toward giving up.
+    pub fn begin_start(self: &Arc<Self>, accept_risk: bool, automatic: bool) -> Result<()> {
+        ensure!(!session::is_running(), "the server is already running");
+        self.spawn("Starting the server", Needs::Main, move |service, job| {
+            if !automatic {
+                service.forget_crashes();
+            }
+            let result = service.start(job, accept_risk, automatic);
+            if let (Err(error), true) = (&result, automatic) {
+                service.record_crash(&format!("{error:#}"));
+            }
+            result
+        })
+    }
+
+    pub fn begin_stop(self: &Arc<Self>) -> Result<()> {
+        {
+            let mut state = self.state();
+            state.restart_at = None;
+            if state.main_job.as_ref().is_some_and(|job| job.title.starts_with("Starting")) {
+                state.cancel_start = true;
+                return Ok(());
+            }
+        }
+        self.spawn("Stopping the server", Needs::Main, |service, _| {
+            service.set_wanted(false)?;
+            service.stop_server()?;
+            Ok("Server stopped, the world is saved".into())
+        })
+    }
+
+    pub fn begin_restart(self: &Arc<Self>, accept_risk: bool) -> Result<()> {
+        self.spawn("Restarting the server", Needs::Main, move |service, job| {
+            service.forget_crashes();
+            if session::is_running() {
+                job.step("Saving and stopping");
+                service.stop_server()?;
+            }
+            service.start(job, accept_risk, false)
+        })
+    }
+
+    fn stop_server(&self) -> Result<()> {
+        session::stop(STOP_TIMEOUT)?;
+        self.server_ended();
+        Ok(())
+    }
+
+    /// Notes that the server is gone, and that this was expected.
+    pub fn server_ended(&self) {
+        let mut state = self.state();
+        state.was_running = false;
+        state.ready = false;
+        state.quitting = false;
+        state.changed = false;
+        state.online.clear();
+        state.snapshot.players = None;
+    }
+
+    pub fn kill(&self) -> Result<()> {
+        self.set_wanted(false)?;
+        let pid = session::pid().context("the server isn't running")?;
+        let pid = rustix::process::Pid::from_raw(pid as i32).context("the server isn't running")?;
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL)?;
+        while session::is_running() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        self.server_ended();
+        self.say(Tone::Bad, "Forced the server to stop");
+        Ok(())
+    }
+
+    fn forget_crashes(&self) {
+        let mut state = self.state();
+        state.crashes.clear();
+        state.crash = None;
+        state.restart_at = None;
+    }
+
+    fn start(&self, job: &Running, accept_risk: bool, automatic: bool) -> Result<String> {
+        self.state().cancel_start = false;
+        let dir = server_dir()?;
+        let config = self.config_or_default()?;
+        let jar = self.jar(job, &dir, &config.server)?;
+        let (java_version, java) = java::find_java(jar.java_version)?;
+
+        // Everything that was changed while the server was running
+        let mut changes = Self::pending_properties();
+        let current = properties::read(&dir)?;
+        let world = changes.get("level-name").cloned().unwrap_or_else(|| worlds::active_name(&current));
+
+        self.protect_world(job, &world, &jar, accept_risk)?;
+        worlds::link_for_old_versions(&dir, &world, &jar.released)?;
+        for (key, value) in worlds::prepare(&world, jar.jar_type, &jar.released)? {
+            changes.insert(key.into(), value);
+        }
+        for key in ["difficulty", "gamemode"] {
+            if let Some(value) = changes.get(key).map(String::as_str).or(properties::get(&current, key)) {
+                changes.insert(key.into(), properties::native_value(key, value, &jar.released));
+            }
+        }
+        // The container always listens here, .env decides which port that is from the outside
+        changes.insert("server-port".into(), "25565".into());
+        changes.insert("server-ip".into(), String::new());
+        changes.insert("level-name".into(), world.clone());
+        properties::write(&dir, &changes)?;
+        fs::remove_file(state_dir()?.join("pending.toml")).ok();
+        // With this in place Minecraft doesn't need a separate first run
+        write_file(&dir.join("eula.txt"), "# Accepted through mcserv: https://aka.ms/MinecraftEULA\neula=true\n")?;
+
+        let existed = worlds::exists(&world)?;
+        let action = if existed { "Loading" } else { "Creating" };
+        self.say(Tone::Info, format!("{action} world \"{world}\" with Java {java_version}"));
+        job.step(format!("{action} the world"));
+
+        let follower = LogFollower::new(log::path(&dir, &jar.released));
+        let since = self.log().next();
+        let memory = java_memory(container_memory());
+        let options = format!("-Xmx{}M {}", memory / 1024 / 1024, log4shell::protect(&dir, jar.jar_type, &jar.released)?);
+        if self.is_stopping() || self.state().cancel_start {
+            bail!("the start was cancelled");
+        }
+        {
+            let mut state = self.state();
+            state.follower = Some(follower);
+            state.ready = false;
+            state.quitting = false;
+            state.online.clear();
+            state.changed = false;
+            state.memory_kills = memory_kills();
+        }
+        session::launch(&dir, &java, &options)?;
+        self.state().was_running = true;
+        self.set_wanted(true)?;
+        write_file(&state_dir()?.join("launched.toml"), &toml::to_string(&config.server)?)?;
+        let used = LastUsed { version: jar.version.clone(), released: jar.released.clone(), jar_type: jar.jar_type };
+        worlds::set_last_used(&world, &used)?;
+        if !existed {
+            mark_played(&world);
+        }
+
+        if let Err(error) = self.wait_until_ready(job, since) {
+            if !automatic && !self.is_stopping() {
+                self.set_wanted(false)?;
+            }
+            return Err(error);
+        }
+        let whitelist = properties::get(&properties::read(&dir)?, "white-list") == Some("true");
+        Ok(format!("Server is ready, {} can join", if whitelist { "only whitelisted players" } else { "anyone" }))
+    }
+
+    fn config_or_default(&self) -> Result<Config> {
+        if let Some(error) = &self.state().config_error {
+            bail!("{error}");
+        }
+        if let Some(config) = &self.state().config {
+            return Ok(config.clone());
+        }
+        let versions = self.versions(JarType::Vanilla)?;
+        self.create_config(&versions)
+    }
+
+    pub fn create_config(&self, versions: &[crate::provisioner::Version]) -> Result<Config> {
+        let mut state = self.state();
+        if let Some(config) = &state.config {
+            return Ok(config.clone());
+        }
+        let config = cfgmaker::generate_config(versions)?;
+        state.config = Some(config.clone());
+        Ok(config)
+    }
+
+    /// Returns the installed jar if it's the right one, and downloads it otherwise.
+    fn jar(&self, job: &Running, dir: &Path, wanted: &ServerConfig) -> Result<InstalledJar> {
+        let installed = jarinstaller::installed_jar(dir)
+            .filter(|jar| jar.version == wanted.version && jar.jar_type == wanted.jar_type);
+        if let Some(jar) = &installed {
+            // Paper keeps fixing versions after they're out. Not being able to check is no problem.
+            let newer = jar.jar_type == JarType::Paper
+                && paper::download(&jar.version).is_ok_and(|newest| newest.build != jar.build);
+            if !newer {
+                return Ok(jar.clone());
+            }
+        }
+        let name = match wanted.jar_type {
+            JarType::Vanilla => "Minecraft".into(),
+            other => other.to_string(),
+        };
+        self.say(Tone::Info, format!("Downloading {name} {}", wanted.version));
+        let download = || -> Result<InstalledJar> {
+            let (download, released) = find_download(wanted.jar_type, &wanted.version)?;
+            java::find_java(download.java_version)?; // don't download a jar that can't run here
+            archive::ensure_space(dir, download.size)?;
+            let jar = InstalledJar {
+                version: wanted.version.clone(),
+                jar_type: wanted.jar_type,
+                java_version: download.java_version,
+                released,
+                build: download.build.clone(),
+            };
+            jarinstaller::install_jar(dir, &download, &jar, |done, total| job.progress(done, total))?;
+            Ok(jar)
+        };
+        match (download(), installed) {
+            (Err(error), Some(jar)) if jarinstaller::installed_jar(dir).as_ref() == Some(&jar) => {
+                self.say(Tone::Info, format!("Using the current build, the update failed: {error:#}"));
+                Ok(jar)
+            }
+            (result, _) => result,
+        }
+    }
+
+    /// Backs up a world before different software opens it for the first time.
+    fn protect_world(&self, job: &Running, world: &str, jar: &InstalledJar, accept_risk: bool) -> Result<()> {
+        if !worlds::exists(world)? {
+            return Ok(());
+        }
+        let Some(change) = self.world_change(world, &jar.version, &jar.released, jar.jar_type) else { return Ok(()) };
+        if let Some(risk) = change.risk
+            && !accept_risk
+        {
+            bail!("{risk} Start the server yourself to confirm.");
+        }
+        self.say(Tone::Info, format!("Backing up \"{world}\" first, as it's opened with {} now", change.what));
+        self.pack_backup(job, world, None, Some("before version change"))?;
+        Ok(())
+    }
+
+    /// Compares what a world was last used with to what's about to open it.
+    pub fn world_change(&self, world: &str, version: &str, released: &str, jar_type: JarType) -> Option<WorldChange> {
+        let last = worlds::last_used(world);
+        let written = crate::server::level::read(&crate::server::worlds_dir().ok()?.join(world)).ok()?.version;
+        let old_version = written.clone().or(last.as_ref().map(|last| last.version.clone()))?;
+        let old_type = last.as_ref().map(|last| last.jar_type).filter(|old| *old != jar_type);
+        let old_released = match &last {
+            Some(last) if last.version == old_version => Some(last.released.clone()),
+            _ => self.released(&old_version),
+        };
+        let older = old_version != version && old_released.is_some_and(|old| released < old.as_str());
+        if old_version == version && old_type.is_none() {
+            return None;
+        }
+        let risk = if older {
+            Some(format!("\"{world}\" was last used with {old_version}. Opening it in {version} can permanently damage it."))
+        } else {
+            old_type.map(|old| {
+                format!("\"{world}\" was last used with {old}. Anything that only {old} or its add-ons know can get lost in {jar_type}.")
+            })
+        };
+        Some(WorldChange { risk, what: format!("{jar_type} {version}") })
+    }
+
+    fn wait_until_ready(&self, job: &Running, mut since: u64) -> Result<()> {
+        let mut last_look = false;
+        loop {
+            // Checked before reading, so the last lines of a crashed server aren't missed
+            let running = session::is_running();
+            let (lines, next) = {
+                let log = self.log();
+                (log.since(since), log.next())
+            };
+            since = next;
+            for line in lines {
+                if let Some(percent) = percent(&line) {
+                    job.update(|job| job.progress = Some(percent / 100.0));
+                }
+                self.say(Tone::Log, line);
+            }
+            let (ready, cancelled) = {
+                let state = self.state();
+                (state.ready, state.cancel_start)
+            };
+            if ready && running {
+                return Ok(());
+            }
+            if cancelled && running && !self.is_stopping() {
+                job.step("Cancelling");
+                self.set_wanted(false)?;
+                if self.stop_server().is_err() {
+                    self.kill()?;
+                }
+                bail!("the start was cancelled");
+            }
+            if !running {
+                if last_look {
+                    self.server_ended();
+                    bail!("the server stopped while starting: {}", self.stop_reason());
+                }
+                last_look = true;
+                thread::sleep(Duration::from_millis(500));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    // ---- Backups and downloads ----
+
+    pub fn begin_backup(self: &Arc<Self>) -> Result<()> {
+        let world = self.active_world()?;
+        ensure!(self.can_pack(&world)?, "the world doesn't exist yet, start the server first");
+        self.spawn("Backing up the world", Needs::Both, move |service, job| {
+            service.note_backup_time()?;
+            let live = session::is_running();
+            if live {
+                session::send("say Backup started")?;
+            }
+            let result = service.pack_backup(job, &world, None, None);
+            if live && session::is_running() {
+                session::send(if result.is_ok() { "say Backup finished" } else { "say Backup failed" }).ok();
+            }
+            let size = result.context("the backup failed")?;
+            Ok(format!("Backed up \"{world}\" ({})", archive::size_text(size)))
+        })
+    }
+
+    /// Some versions only write level.dat the first time they save, which a backup makes them do.
+    fn can_pack(&self, world: &str) -> Result<bool> {
+        Ok(worlds::exists(world)? || self.state().ready && session::is_running() && self.active_world()? == world)
+    }
+
+    /// Packs a world as it is right now, and returns the size of the result. If the server is using
+    /// it, it's copied first, which keeps the time that saving is paused short.
+    fn pack_backup(&self, job: &Running, world: &str, target: Option<PathBuf>, reason: Option<&str>) -> Result<u64> {
+        let folders = worlds::folders(world)?;
+        let size = folders.iter().map(|folder| archive::folder_size(folder)).sum();
+        let live = session::is_running() && self.active_world()? == world;
+        backups::ensure_space(size, live)?;
+        let is_backup = target.is_none();
+        let target = match target {
+            Some(target) => {
+                archive::ensure_space(target.parent().unwrap_or(&target), size)?;
+                target
+            }
+            None => backups::new_path(world, reason)?,
+        };
+        let name = |folder: &Path| folder.file_name().and_then(|name| name.to_str()).unwrap_or("world").to_string();
+
+        let mut staging = None;
+        let folders: Vec<(PathBuf, String)> = if live {
+            let copy = archive::new_staging("copy")?;
+            let result = self.copy_live(job, &folders, &copy, size);
+            staging = Some(copy.clone());
+            if let Err(error) = result {
+                fs::remove_dir_all(&copy).ok();
+                return Err(error);
+            }
+            job.free_server();
+            folders.iter().map(|folder| (copy.join(name(folder)), name(folder))).collect()
+        } else {
+            folders.iter().map(|folder| (folder.clone(), name(folder))).collect()
+        };
+        if is_backup && reason.is_none() {
+            clear_played(world);
+            if live && !self.state().online.is_empty() {
+                mark_played(world);
+            }
+        }
+        let folders = if is_backup { folders } else { joined(folders) };
+        let result = archive::pack(&folders, &target, |done, total| job.progress(done, total));
+        if let Some(staging) = staging {
+            fs::remove_dir_all(staging).ok();
+        }
+        if let Err(error) = result {
+            if is_backup {
+                mark_played(world); // so the timer tries again
+            }
+            return Err(error);
+        }
+        if is_backup {
+            let keep = self.state().config.as_ref().map_or(2, |config| config.backups.keep);
+            backups::prune(world, keep)?;
+        }
+        Ok(fs::metadata(&target).map_or(0, |metadata| metadata.len()))
+    }
+
+    /// Copies a world while the server is using it, with saving paused so nothing changes halfway.
+    fn copy_live(&self, job: &Running, folders: &[PathBuf], target: &Path, total: u64) -> Result<()> {
+        struct ResumeSaving;
+        impl Drop for ResumeSaving {
+            fn drop(&mut self) {
+                if session::is_running() {
+                    session::send("save-on").ok();
+                }
+            }
+        }
+        job.step("Saving the world");
+        ensure!(self.state().ready, "the server is still starting, try again in a moment");
+        let _resume = ResumeSaving;
+        session::send("save-off")?;
+        let since = self.log().next();
+        // Paper hangs on "flush" from 1.8 to 1.9, until it kills itself
+        let flush = !self.state().snapshot.launched.as_ref().is_some_and(|server| server.jar_type == JarType::Paper)
+            || self.installed_released().as_str() >= "2016-06-08";
+        session::send(if flush { "save-all flush" } else { "save-all" })?;
+        let started = Instant::now();
+        while !self.log().since(since).iter().any(|line| is_saved(line)) {
+            ensure!(session::is_running(), "the server stopped during the backup");
+            ensure!(started.elapsed() < SAVE_TIMEOUT, "the server didn't finish saving in time");
+            ensure!(!self.is_stopping(), "the container is stopping");
+            thread::sleep(Duration::from_millis(100));
+        }
+        // Chunks that players just left are written even now, so give those a moment to finish. That
+        // may never happen while someone's exploring, but the copy makes up for it.
+        let settled = || folders.iter().filter_map(|folder| archive::last_change(folder)).all(|change| {
+            change.elapsed().is_ok_and(|passed| passed > Duration::from_secs(2))
+        });
+        let waiting = Instant::now();
+        while !settled() && waiting.elapsed() < SETTLE_TIMEOUT {
+            ensure!(session::is_running(), "the server stopped during the backup");
+            ensure!(!self.is_stopping(), "the container is stopping");
+            thread::sleep(Duration::from_millis(200));
+        }
+        let mut done = 0;
+        for folder in folders {
+            archive::copy_folder(folder, &target.join(folder.file_name().unwrap_or_default()), |size| {
+                done += size;
+                job.progress(done.min(total), total);
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn begin_load_backup(self: &Arc<Self>, file: String) -> Result<()> {
+        ensure!(!session::is_running(), "stop the server first");
+        let world = self.active_world()?;
+        backups::path(&world, &file)?;
+        self.spawn("Loading the backup", Needs::Both, move |service, job| {
+            ensure!(!session::is_running(), "stop the server first");
+            let checked = backups::unpack(&world, &file, |done, total| job.progress(done, total))?;
+            let result = (|| {
+                if worlds::exists(&world)? {
+                    job.step("Keeping a copy of the current world");
+                    // Its own copy can push out older ones, but the loaded backup is already unpacked
+                    service.pack_backup(job, &world, None, Some("before loading a backup"))?;
+                }
+                worlds::install(&checked.layout, &world)
+            })();
+            fs::remove_dir_all(&checked.staging).ok();
+            result?;
+            mark_played(&world);
+            Ok(format!("Loaded the backup into \"{world}\""))
+        })
+    }
+
+    pub fn begin_download_world(self: &Arc<Self>, world: String) -> Result<()> {
+        ensure!(self.can_pack(&world)?, "the world hasn't been created yet");
+        self.spawn("Preparing the download", Needs::Both, move |service, job| {
+            let file = format!("{world}.zip");
+            service.hold_downloads();
+            let result = service.pack_backup(job, &world, Some(transfer_dir().join("download").join(&file)), None);
+            service.start_download_timer();
+            result?;
+            Ok(format!("{file} is ready in the download folder"))
+        })
+    }
+
+    pub fn begin_download_backup(self: &Arc<Self>, file: String) -> Result<()> {
+        let world = self.active_world()?;
+        let source = backups::path(&world, &file)?;
+        self.spawn("Preparing the download", Needs::Side, move |service, _| {
+            let folder = transfer_dir().join("download");
+            let name = format!("{world}_{file}");
+            archive::ensure_space(&folder, fs::metadata(&source)?.len())?;
+            service.hold_downloads();
+            let part = folder.join(format!("{name}.part"));
+            fs::remove_file(&part).ok();
+            let result = fs::copy(&source, &part).and_then(|_| fs::rename(&part, folder.join(&name)));
+            service.start_download_timer();
+            result.context("could not copy the backup")?;
+            Ok(format!("{name} is ready in the download folder"))
+        })
+    }
+
+    // ---- Uploads ----
+
+    pub fn begin_check(self: &Arc<Self>, kind: UploadKind, name: String) -> Result<()> {
+        let path = self.upload_path(&name)?;
+        let jar_type = self.jar_type()?;
+        {
+            // Forget the last one right away, so nobody mistakes its outcome for this one's
+            let _job = self.claim("Checking the upload", Needs::Side)?;
+            self.drop_checked();
+        }
+        self.spawn("Checking the upload", Needs::Side, move |service, job| {
+            let result = match kind {
+                UploadKind::Addon => addons::check(&path, jar_type).map(|(addon, replaced)| {
+                    let notes = replaced.iter().map(|file| format!("Replaces {file}")).collect();
+                    (format!("{} {}", addon.name, addon.version).trim().to_string(), notes, Checked::Addon(path))
+                }),
+                UploadKind::World => import::check(&path, |done, total| job.progress(done, total))
+                    .map(|checked| service.review_world(checked, path)),
+            };
+            let mut state = service.state();
+            let review = Review { kind, upload: name, name: String::new(), notes: vec![], error: None };
+            state.review = Some(match result {
+                Ok((name, notes, checked)) => {
+                    state.checked = Some(checked);
+                    Review { name, notes, ..review }
+                }
+                Err(error) => Review { error: Some(format!("{error:#}")), ..review },
+            });
+            Ok(String::new())
+        })
+    }
+
+    fn review_world(&self, checked: import::Checked, upload: PathBuf) -> (String, Vec<String>, Checked) {
+        let mut notes = vec![];
+        if let Some(version) = &checked.level.version {
+            notes.push(format!("Last used with Minecraft {version}"));
+            let selected = self.state().snapshot.released.clone();
+            if !selected.is_empty() && self.released(version).is_some_and(|released| released > selected) {
+                notes.push("That's newer than your server, choose that version or a newer one before using it".into());
+            }
+        }
+        if checked.level.hardcore {
+            notes.push("This is a hardcore world".into());
+        }
+        if !checked.has_chunks {
+            notes.push("It has no terrain in it, only settings. The terrain will be generated again.".into());
+        }
+        // Anything goes in an upload's name, so suggest the closest one that's allowed
+        let mut name: String = checked.name.chars().filter(|c| c.is_ascii_alphanumeric() || " _-".contains(*c)).take(28).collect();
+        name = name.trim_matches([' ', '-']).to_string();
+        if worlds::check_name(&name).is_err() {
+            name = "imported".into();
+        }
+        let free = |name: &String| worlds::is_free(name).unwrap_or(false);
+        if !free(&name) {
+            name = (2..).map(|number| format!("{name} {number}")).find(free).unwrap_or(name);
+        }
+        (name, notes, Checked::World(checked, upload))
+    }
+
+    pub fn import(&self, name: &str) -> Result<()> {
+        let job = self.claim("Importing", Needs::Side)?;
+        let checked = self.state().checked.take().context("there's nothing to import")?;
+        let result = match &checked {
+            Checked::World(world, upload) => (|| {
+                worlds::check_name(name)?;
+                ensure!(worlds::is_free(name)?, "there already is a world named \"{name}\", or backups of one");
+                worlds::install(&world.layout, name)?;
+                fs::remove_dir_all(&world.staging).ok();
+                mark_played(name);
+                Ok((format!("Imported \"{name}\""), upload))
+            })(),
+            Checked::Addon(upload) => self.jar_type().and_then(|jar_type| addons::install(upload, jar_type)).map(|addon| {
+                self.note_change();
+                (format!("Installed {}", addon.name), upload)
+            }),
+        };
+        match result {
+            Ok((message, upload)) => {
+                // Only now that the imported copy is safely in place
+                super::transfer::remove(upload).ok();
+                self.state().review = None;
+                drop(job);
+                self.say(Tone::Good, message);
+                Ok(())
+            }
+            Err(error) => {
+                // Still there to try again, for example with another name
+                self.state().checked = Some(checked);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn drop_checked(&self) {
+        let (checked, _) = {
+            let mut state = self.state();
+            (state.checked.take(), state.review.take())
+        };
+        if let Some(Checked::World(world, _)) = checked {
+            fs::remove_dir_all(world.staging).ok();
+        }
+    }
+
+    // ---- Shared ----
+
+    pub fn stop_reason(&self) -> String {
+        let log = self.log().since(0);
+        let out_of_memory = memory_kills() > self.state().memory_kills;
+        stop_reason(&log, out_of_memory)
+    }
+
+    pub fn active_world(&self) -> Result<String> {
+        let pending = Self::pending_properties().remove("level-name").filter(|_| !session::is_running());
+        Ok(match pending {
+            Some(name) => name,
+            None => worlds::active_name(&properties::read(&server_dir()?)?),
+        })
+    }
+
+    pub fn jar_type(&self) -> Result<JarType> {
+        Ok(self.state().config.as_ref().context("the config isn't available yet")?.server.jar_type)
+    }
+
+    /// Remembers that the running server doesn't use the newest settings yet.
+    pub fn note_change(&self) {
+        let mut state = self.state();
+        state.changed |= state.phase() != Phase::Stopped;
+    }
+
+    pub fn note_backup_time(&self) -> Result<()> {
+        write_file(&state_dir()?.join("last-backup"), &format!("{}\n", jiff::Timestamp::now().as_second()))
+    }
+
+    pub fn set_properties(&self, changes: BTreeMap<String, String>) -> Result<()> {
+        if !session::is_running() && self.state().main_job.is_none() {
+            return properties::write(&server_dir()?, &changes);
+        }
+        let mut pending = Self::pending_properties();
+        pending.extend(changes);
+        write_file(&state_dir()?.join("pending.toml"), &toml::to_string(&pending)?)?;
+        self.note_change();
+        Ok(())
+    }
+}
+
+pub struct WorldChange {
+    pub risk: Option<String>,
+    what: String,
+}
+
+/// For downloads: puts separate dimensions inside the world, the way single player expects them.
+fn joined(folders: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> {
+    let Some((main, name)) = folders.first().cloned() else { return folders };
+    let place = |(path, part): (PathBuf, String)| {
+        let dimension = if part.ends_with("_nether") { "DIM-1" } else { "DIM1" };
+        if path != main && path.join(dimension).is_dir() && !main.join(dimension).exists() {
+            (path.join(dimension), format!("{name}/{dimension}"))
+        } else {
+            (path, part)
+        }
+    };
+    folders.into_iter().map(place).collect()
+}
+
+/// Marks a world as changed, so the next automatic backup isn't skipped.
+pub fn mark_played(world: &str) {
+    if let Ok(dir) = state_dir() {
+        write_file(&dir.join("played").join(world), "").ok();
+    }
+}
+
+fn clear_played(world: &str) {
+    if let Ok(dir) = state_dir() {
+        fs::remove_file(dir.join("played").join(world)).ok();
+    }
+}
+
+pub fn was_played(world: &str) -> bool {
+    state_dir().is_ok_and(|dir| dir.join("played").join(world).exists()) || backups::list(world).is_empty()
+}
+
+/// The container's memory limit, or all of the machine's memory without one.
+pub fn container_memory() -> u64 {
+    let machine = || {
+        let info = fs::read_to_string("/proc/meminfo").ok()?;
+        let kilobytes: u64 = info.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
+        Some(kilobytes * 1024)
+    };
+    let machine = machine().unwrap_or(2 << 30);
+    let limit = fs::read_to_string("/sys/fs/cgroup/memory.max").ok().and_then(|text| text.trim().parse().ok());
+    limit.unwrap_or(u64::MAX).min(machine)
+}
+
+/// Java gets three quarters, but always leaves 1 GB for its own overhead and everything else.
+pub fn java_memory(limit: u64) -> u64 {
+    const GIGABYTE: u64 = 1 << 30;
+    let share = (limit / 4 * 3).min(limit.saturating_sub(GIGABYTE));
+    share.max(limit / 2).max(GIGABYTE / 2)
+}
+
+fn is_saved(line: &str) -> bool {
+    let message = line.split_once("INFO]: ").or_else(|| line.split_once("[INFO] ")).map_or(line, |(_, message)| message);
+    !message.starts_with(['<', '[', '*'])
+        && ["Saved the game", "Saved the world", "Save complete"].iter().any(|text| message.contains(text))
+}
+
+/// How often the container ran out of memory and something was killed for it.
+fn memory_kills() -> u64 {
+    let events = fs::read_to_string("/sys/fs/cgroup/memory.events").unwrap_or_default();
+    let count = events.lines().find_map(|line| line.strip_prefix("oom_kill "));
+    count.and_then(|count| count.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Explains why a server stopped, as well as its last output can tell.
+fn stop_reason(log: &[String], out_of_memory: bool) -> String {
+    let errors = server_dir().and_then(|dir| Ok(fs::read(dir.join(session::ERROR_LOG))?)).unwrap_or_default();
+    let errors = String::from_utf8_lossy(&errors);
+    let recent = || log.iter().rev().take(300).map(String::as_str).chain(errors.lines());
+    let find = |text: &str| recent().any(|line| line.contains(text));
+    if session::exit_code() == Some(137) {
+        return match out_of_memory {
+            true => "it ran out of the memory the container can use, raise RAM in .env".into(),
+            false => "something forced it to stop".into(),
+        };
+    }
+    if find("java.lang.OutOfMemoryError") {
+        return "Minecraft ran out of memory, raise RAM in .env".into();
+    }
+    if find("Incompatible mods found") || find("requires any version of") {
+        return "a mod doesn't fit this version, or needs another mod. See the Console tab".into();
+    }
+    if find("A single server tick took") || log.iter().any(|line| line.contains("The server has stopped responding")) {
+        return "it froze for more than a minute".into();
+    }
+    let exception = recent().find(|line| {
+        let start = line.split_whitespace().next().unwrap_or("").trim_end_matches(':');
+        start.contains('.') && (start.ends_with("Exception") || start.ends_with("Error"))
+    });
+    match exception {
+        Some(line) => line.trim().chars().take(200).collect(),
+        None => "see the Console tab for details".into(),
+    }
+}
+
+/// Finds a percentage in a log line such as `Preparing spawn area: 45%`.
+fn percent(line: &str) -> Option<f64> {
+    let before = &line[..line.find('%')?];
+    let digits = before.rsplit(|character: char| !character.is_ascii_digit()).next()?;
+    digits.parse().ok().filter(|percent| *percent <= 100.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_gets_its_share_of_the_container() {
+        let gigabytes = |limit: f64| java_memory((limit * (1u64 << 30) as f64) as u64) as f64 / (1u64 << 30) as f64;
+        assert_eq!([4.0, 6.0, 8.0].map(gigabytes), [3.0, 4.5, 6.0]);
+        assert_eq!([1.0, 2.0, 3.0].map(gigabytes), [0.5, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn recognizes_a_finished_save() {
+        for line in [
+            "[20:55:13] [Server thread/INFO]: System chat: Saved the game",
+            "[20:56:37] [Server thread/INFO]: Saved the world",
+            "2026-12-29 20:57:33 [INFO] CONSOLE: Save complete.",
+        ] {
+            assert!(is_saved(line), "{line}");
+        }
+        assert!(!is_saved("[20:55:13] [Server thread/INFO]: <Notch> Saved the game"));
+        assert!(!is_saved("[20:55:13] [Server thread/INFO]: Saving the game"));
+    }
+
+    #[test]
+    fn reads_percentages() {
+        assert_eq!(percent("[x] [Server thread/INFO]: Preparing spawn area: 45%"), Some(45.0));
+        assert_eq!(percent("no percentage"), None);
+        assert_eq!(percent("%"), None);
+    }
+}

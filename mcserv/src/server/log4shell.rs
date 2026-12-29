@@ -7,17 +7,20 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::provisioner::cfgmaker::JarType;
+
 const CONFIG_NAME: &str = ".mcserv-log4j2.xml";
 const CONFIG_1_7: &str = include_str!("log4j/log4j2_17-111.xml");
 const CONFIG_1_12: &str = include_str!("log4j/log4j2_112-116.xml");
 
 /// Returns the Java options that make this version safe, or nothing if it isn't affected.
-pub fn protect(server_dir: &Path, released: &str) -> Result<String> {
+/// Paper and Fabric ship their own fix, and need their own Log4j config to stay in place.
+pub fn protect(server_dir: &Path, jar_type: JarType, released: &str) -> Result<String> {
     if released >= "2021-12-10" {
         return Ok(String::new()); // fixed in 1.18.1
     }
     let mut options = String::from("-Dlog4j2.formatMsgNoLookups=true");
-    if let Some(config) = config(released) {
+    if let Some(config) = config(released).filter(|_| jar_type == JarType::Vanilla) {
         fs::write(server_dir.join(CONFIG_NAME), config)?;
         options += &format!(" -Dlog4j.configurationFile={CONFIG_NAME}");
     }
@@ -46,7 +49,7 @@ mod tests {
         assert_eq!(config("2021-01-14T16:05:32+00:00"), Some(CONFIG_1_12)); // 1.16.5
         assert_eq!(config("2021-06-08T11:00:40+00:00"), None); // 1.17
         let dir = std::env::temp_dir();
-        assert!(protect(&dir, "2021-11-30T09:16:29+00:00").unwrap().contains("NoLookups")); // 1.18
-        assert!(protect(&dir, "2021-12-10T08:23:00+00:00").unwrap().is_empty()); // 1.18.1
+        assert!(protect(&dir, JarType::Vanilla, "2021-11-30T09:16:29+00:00").unwrap().contains("NoLookups")); // 1.18
+        assert!(protect(&dir, JarType::Vanilla, "2021-12-10T08:23:00+00:00").unwrap().is_empty()); // 1.18.1
     }
 }

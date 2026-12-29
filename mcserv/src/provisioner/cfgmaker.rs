@@ -5,104 +5,92 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::jarfinder::JarVersion;
+use super::Version;
+use crate::server::{state_dir, write_file};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
-    pub gameplay: GameplayConfig,
+    pub snapshots: SnapshotConfig,
+    #[serde(default)]
+    pub backups: BackupConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub version: String,
     #[serde(default)]
     pub jar_type: JarType,
 }
 
+/// Whether the version picker shows snapshots, remembered for each jar type.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct GameplayConfig {
-    pub difficulty: Difficulty,
-    pub gamemode: Gamemode,
-    pub force_gamemode: bool,
-    pub hardcore: bool,
+pub struct SnapshotConfig {
+    pub vanilla: bool,
+    pub paper: bool,
+    pub fabric: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    /// Minutes between automatic backups, zero turns them off.
+    pub every: u64,
+    /// How many backups each world keeps.
+    pub keep: usize,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self { every: 0, keep: 2 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JarType {
     #[default]
     Vanilla,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Difficulty {
-    Peaceful,
-    #[default]
-    Easy,
-    Normal,
-    Hard,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Gamemode {
-    #[default]
-    Survival,
-    Creative,
-    Adventure,
-    Spectator,
+    Paper,
+    Fabric,
 }
 
 impl JarType {
-    pub const ALL: &[JarType] = &[JarType::Vanilla];
-}
-
-impl Difficulty {
-    pub const ALL: &[Difficulty] = &[Difficulty::Peaceful, Difficulty::Easy, Difficulty::Normal, Difficulty::Hard];
-}
-
-impl Gamemode {
-    pub const ALL: &[Gamemode] =
-        &[Gamemode::Survival, Gamemode::Creative, Gamemode::Adventure, Gamemode::Spectator];
+    pub const ALL: &[JarType] = &[JarType::Vanilla, JarType::Paper, JarType::Fabric];
 }
 
 impl fmt::Display for JarType {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {
-            JarType::Vanilla => "vanilla",
+            JarType::Vanilla => "Vanilla",
+            JarType::Paper => "Paper",
+            JarType::Fabric => "Fabric",
         })
     }
 }
 
-impl fmt::Display for Difficulty {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self {
-            Difficulty::Peaceful => "peaceful",
-            Difficulty::Easy => "easy",
-            Difficulty::Normal => "normal",
-            Difficulty::Hard => "hard",
-        })
+impl SnapshotConfig {
+    pub fn get(&self, jar_type: JarType) -> bool {
+        match jar_type {
+            JarType::Vanilla => self.vanilla,
+            JarType::Paper => self.paper,
+            JarType::Fabric => self.fabric,
+        }
     }
-}
 
-impl fmt::Display for Gamemode {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self {
-            Gamemode::Survival => "survival",
-            Gamemode::Creative => "creative",
-            Gamemode::Adventure => "adventure",
-            Gamemode::Spectator => "spectator",
-        })
+    pub fn set(&mut self, jar_type: JarType, shown: bool) {
+        match jar_type {
+            JarType::Vanilla => self.vanilla = shown,
+            JarType::Paper => self.paper = shown,
+            JarType::Fabric => self.fabric = shown,
+        }
     }
 }
 
 pub fn config_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".config/mcserv/config.toml"))
+    Ok(state_dir()?.join("config.toml"))
 }
 
 /// Reads the config, or returns `None` if it hasn't been created yet.
@@ -112,31 +100,23 @@ pub fn load_config() -> Result<Option<Config>> {
         return Ok(None);
     }
     let text = fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
-    let config = toml::from_str(&text).with_context(|| format!("invalid config in {}", path.display()))?;
+    let mut config: Config =
+        toml::from_str(&text).with_context(|| format!("invalid config in {}", path.display()))?;
+    config.backups.keep = config.backups.keep.max(1);
     Ok(Some(config))
 }
 
 pub fn save_config(config: &Config) -> Result<()> {
-    let path = config_path()?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
-    }
-    fs::write(&path, toml::to_string_pretty(config)?)
-        .with_context(|| format!("could not write {}", path.display()))
+    write_file(&config_path()?, &toml::to_string_pretty(config)?)
 }
 
 /// Creates and saves the default config: the latest release, vanilla.
-pub fn generate_config(versions: &[JarVersion]) -> Result<Config> {
-    let latest = versions
-        .iter()
-        .find(|version| version.version_type == "release") // Mojang lists the newest first
-        .context("Mojang's manifest has no release versions")?;
+pub fn generate_config(versions: &[Version]) -> Result<Config> {
+    let latest = versions.iter().find(|version| !version.preview).context("Mojang lists no release versions")?;
     let config = Config {
-        server: ServerConfig {
-            version: latest.version_id.clone(),
-            jar_type: JarType::Vanilla,
-        },
-        gameplay: GameplayConfig::default(),
+        server: ServerConfig { version: latest.id.clone(), jar_type: JarType::Vanilla },
+        snapshots: SnapshotConfig::default(),
+        backups: BackupConfig::default(),
     };
     save_config(&config)?;
     Ok(config)
@@ -148,19 +128,19 @@ mod tests {
 
     #[test]
     fn config_survives_a_round_trip() {
-        let config = Config {
-            server: ServerConfig { version: "26.4.1".into(), jar_type: JarType::Vanilla },
-            gameplay: GameplayConfig { difficulty: Difficulty::Hard, hardcore: true, ..Default::default() },
-        };
+        let mut config: Config = toml::from_str("[server]\nversion = \"26.4.1\"\njar_type = \"paper\"").unwrap();
+        config.snapshots.set(JarType::Paper, true);
+        config.backups.every = 60;
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+        assert!(config.snapshots.get(JarType::Paper) && !config.snapshots.get(JarType::Vanilla));
     }
 
     #[test]
     fn missing_options_use_defaults() {
         let config: Config = toml::from_str("[server]\nversion = \"1.21.11\"").unwrap();
         assert_eq!(config.server.jar_type, JarType::Vanilla);
-        assert_eq!(config.gameplay, GameplayConfig::default());
+        assert_eq!(config.backups, BackupConfig { every: 0, keep: 2 });
     }
 
     #[test]

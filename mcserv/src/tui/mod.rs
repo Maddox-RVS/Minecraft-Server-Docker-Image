@@ -1,5 +1,7 @@
 mod app;
 mod draw;
+mod popup;
+mod tabs;
 mod theme;
 mod widgets;
 
@@ -8,7 +10,9 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+};
 use ratatui::crossterm::execute;
 
 use app::App;
@@ -20,21 +24,21 @@ pub fn run() -> Result<()> {
     let mut terminal = ratatui::init();
     let restore = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        execute!(stdout(), DisableMouseCapture).ok();
+        execute!(stdout(), DisableMouseCapture, DisableBracketedPaste).ok();
         restore(info);
     }));
-    execute!(stdout(), EnableMouseCapture)?;
+    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
 
     let result = main_loop(&mut terminal);
 
-    execute!(stdout(), DisableMouseCapture).ok();
+    execute!(stdout(), DisableMouseCapture, DisableBracketedPaste).ok();
     ratatui::restore();
     result
 }
 
 fn main_loop(terminal: &mut DefaultTerminal) -> Result<()> {
     let mut app = App::new();
-    app.spawn_workers();
+    app.connect();
     while !app.quit {
         app.receive_messages();
         terminal.draw(|frame| draw::draw(&mut app, frame))?;
@@ -45,6 +49,7 @@ fn main_loop(terminal: &mut DefaultTerminal) -> Result<()> {
             match event::read()? {
                 Event::Key(key) => app.on_key(key),
                 Event::Mouse(mouse) => app.on_mouse(mouse),
+                Event::Paste(text) => app.on_paste(&text),
                 _ => {}
             }
             timeout = Duration::ZERO;

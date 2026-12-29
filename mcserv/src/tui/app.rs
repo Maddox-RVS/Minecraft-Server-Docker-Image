@@ -1,113 +1,80 @@
-use std::fmt::Display;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Position, Rect};
 
-use crate::provisioner::cfgmaker::{self, Config, Difficulty, Gamemode, JarType};
-use crate::provisioner::get_jar_versions;
-use crate::provisioner::jarfinder::JarVersion;
-use crate::server::start::Progress;
-use crate::server::status::{Phase, Status};
-use crate::server::{session, start, status};
+use super::popup::{Popup, Step};
+use super::tabs::{self, Act, Tab};
+use crate::client::Client;
+use crate::protocol::{Command, Phase, Request, Response, Snapshot, Tone};
+use crate::provisioner::Version;
+use crate::provisioner::cfgmaker::JarType;
 
-const MAX_ACTIVITY: usize = 200;
+const REFRESH: Duration = Duration::from_millis(400);
+const TOAST_TIME: Duration = Duration::from_secs(6);
+const KEPT_LINES: usize = 3000;
 
 pub enum Message {
-    Status(Status),
-    Versions(Result<Vec<JarVersion>, String>),
-    Progress(Progress),
-    JobDone(Result<(), String>),
+    Snapshot(Box<Snapshot>),
+    Log { lines: Vec<String>, next: u64 },
+    Lost(String),
+    Versions(JarType, Result<Vec<Version>, String>),
+    /// A command finished, along with what it was.
+    Done(Command, Result<(), String>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Item {
-    Power,
-    Version,
-    JarType,
-    Difficulty,
-    Gamemode,
-    ForceGamemode,
-    Hardcore,
-}
-
-impl Item {
-    pub const ALL: [Item; 7] = [
-        Item::Power,
-        Item::Version,
-        Item::JarType,
-        Item::Difficulty,
-        Item::Gamemode,
-        Item::ForceGamemode,
-        Item::Hardcore,
-    ];
-    pub const SETTINGS: &'static [Item] = Self::ALL.split_at(1).1;
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Job {
-    Starting,
-    Stopping,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
-    Info,
-    Log,
-    Good,
-    Bad,
-}
-
-#[derive(Clone, PartialEq, Debug)]
-pub enum Action {
-    Stop,
-    Quit,
-    SetVersion(String),
-}
-
-pub struct Confirm {
-    pub title: &'static str,
-    pub text: String,
-    pub yes: &'static str,
-    pub yes_focused: bool,
-    pub action: Action,
+/// What the connection needs to know about the screen.
+#[derive(Default)]
+struct Interest {
+    diagnostics: bool,
+    log_next: u64,
 }
 
 #[derive(Default)]
-pub struct Picker {
-    pub search: String,
-    pub snapshots: bool,
-    pub selected: usize,
+pub struct Console {
+    pub lines: Vec<String>,
+    pub input: String,
+    /// How many lines the view is scrolled up from the end.
+    pub scroll: usize,
+    history: Vec<String>,
+    recalled: Option<usize>,
 }
 
 /// Something on screen that reacts to a click.
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 pub enum Target {
-    Item(Item),
-    PickerRow(usize),
-    Confirm(bool),
+    Tab(Tab),
+    Item(usize),
+    /// A switch or button inside a row, which works without selecting the row first.
+    Act(Act),
+    Popup(usize),
 }
 
 pub struct App {
     pub quit: bool,
-    pub focus: Item,
-    pub config: Option<Config>,
-    pub status: Status,
-    pub versions: Option<Result<Vec<JarVersion>, String>>,
-    pub job: Option<Job>,
-    pub launched: bool,
-    pub progress: Option<f64>,
-    pub download: Option<(u64, u64)>,
-    pub activity: Vec<(Tone, String)>,
-    pub picker: Option<Picker>,
-    pub confirm: Option<Confirm>,
+    pub tab: Tab,
+    pub focus: [usize; Tab::ALL.len()],
+    /// The first visible row of each tab's list.
+    pub scroll: [usize; Tab::ALL.len()],
+    pub snapshot: Snapshot,
+    pub loaded: bool,
+    pub lost: Option<String>,
+    pub popups: Vec<Popup>,
+    pub versions: Option<(JarType, Result<Vec<Version>, String>)>,
+    pub console: Console,
+    pub advanced_open: bool,
+    pub toast: Option<(Tone, String, Instant)>,
+    pub working: usize,
     pub targets: Vec<(Rect, Target)>,
     pub tick: usize,
-    pub config_broken: bool,
+    seen_activity: Option<u64>,
+    commands: Sender<Command>,
+    interest: Arc<Mutex<Interest>>,
     sender: Sender<Message>,
     messages: Receiver<Message>,
 }
@@ -115,154 +82,175 @@ pub struct App {
 impl App {
     pub fn new() -> Self {
         let (sender, messages) = channel();
+        let (commands, queue) = channel();
+        spawn_command_worker(queue, sender.clone());
         Self {
             quit: false,
-            focus: Item::Power,
-            config: None,
-            status: Status::default(),
+            tab: Tab::Server,
+            focus: Default::default(),
+            scroll: Default::default(),
+            snapshot: Snapshot::default(),
+            loaded: false,
+            lost: None,
+            popups: vec![],
             versions: None,
-            job: None,
-            launched: false,
-            progress: None,
-            download: None,
-            activity: vec![],
-            picker: None,
-            confirm: None,
+            console: Console::default(),
+            advanced_open: false,
+            toast: None,
+            working: 0,
             targets: vec![],
             tick: 0,
-            config_broken: false,
+            seen_activity: None,
+            commands,
+            interest: Arc::default(),
             sender,
             messages,
         }
     }
 
-    pub fn spawn_workers(&mut self) {
-        match cfgmaker::load_config() {
-            Ok(config) => self.config = config,
-            Err(error) => {
-                self.config_broken = true;
-                self.say(Tone::Bad, format!("{error:#}"));
-            }
-        }
-        match status::read() {
-            Ok(status) => self.status = status,
-            Err(error) => self.say(Tone::Bad, format!("{error:#}")),
-        }
-        let sender = self.sender.clone();
+    /// Keeps the screen up to date from now on.
+    pub fn connect(&self) {
+        let (sender, interest) = (self.sender.clone(), self.interest.clone());
         thread::spawn(move || {
+            let mut client = Client::default();
             loop {
-                thread::sleep(Duration::from_secs(1));
-                if let Ok(status) = status::read()
-                    && sender.send(Message::Status(status)).is_err()
-                {
-                    return;
+                let (diagnostics, since) = {
+                    let interest = interest.lock().unwrap_or_else(PoisonError::into_inner);
+                    (interest.diagnostics, interest.log_next)
+                };
+                let messages = [Request::Snapshot { diagnostics }, Request::Log { since }].map(|request| {
+                    match client.request(&request) {
+                        Ok(Response::Snapshot(snapshot)) => Message::Snapshot(snapshot),
+                        Ok(Response::Log { lines, next }) => {
+                            interest.lock().unwrap_or_else(PoisonError::into_inner).log_next = next;
+                            Message::Log { lines, next: since }
+                        }
+                        Ok(_) => Message::Lost("unexpected reply".into()),
+                        Err(error) => Message::Lost(format!("{error:#}")),
+                    }
+                });
+                for message in messages {
+                    if sender.send(message).is_err() {
+                        return;
+                    }
                 }
+                thread::sleep(REFRESH);
             }
         });
-        self.fetch_versions();
     }
 
-    fn fetch_versions(&mut self) {
-        self.versions = None;
+    /// Asks the service for something, without making the screen wait for it.
+    pub fn send(&mut self, command: Command) {
+        self.working += 1;
+        self.commands.send(command).ok();
+    }
+
+    pub fn fetch_versions(&mut self, jar_type: JarType) {
+        if !matches!(&self.versions, Some((current, Ok(_))) if *current == jar_type) {
+            self.versions = None;
+        }
         let sender = self.sender.clone();
         thread::spawn(move || {
-            let versions = get_jar_versions().map_err(|error| format!("{error:#}"));
-            sender.send(Message::Versions(versions)).ok();
+            let result = match Client::default().request(&Request::Versions { jar_type }) {
+                Ok(Response::Versions(versions)) => Ok(versions),
+                Ok(Response::Error(error)) => Err(error),
+                Ok(_) => Err("unexpected reply".into()),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            sender.send(Message::Versions(jar_type, result)).ok();
         });
     }
 
     pub fn receive_messages(&mut self) {
         self.tick += 1;
+        self.interest.lock().unwrap_or_else(PoisonError::into_inner).diagnostics = self.tab == Tab::Diagnostics;
         while let Ok(message) = self.messages.try_recv() {
             self.on_message(message);
+        }
+        if self.toast.as_ref().is_some_and(|(_, _, shown)| shown.elapsed() > TOAST_TIME) {
+            self.toast = None;
         }
     }
 
     pub fn on_message(&mut self, message: Message) {
         match message {
-            Message::Status(status) => self.status = status,
-            Message::Versions(versions) => {
-                match &versions {
-                    Ok(versions) if self.config.is_none() && !self.config_broken && self.job.is_none() => {
-                        match cfgmaker::generate_config(versions) {
-                            Ok(config) => self.config = Some(config),
-                            Err(error) => self.say(Tone::Bad, format!("{error:#}")),
-                        }
-                    }
-                    Err(error) => self.say(Tone::Bad, format!("Couldn't load the version list: {error}")),
-                    _ => {}
-                }
-                self.versions = Some(versions);
+            Message::Snapshot(snapshot) => {
+                self.snapshot = *snapshot;
+                self.loaded = true;
+                self.lost = None;
+                self.notice_news();
+                self.clamp_focus();
+                popup_step(self, |popup, app| popup.on_update(app));
             }
-            Message::Progress(progress) => self.on_progress(progress),
-            Message::JobDone(result) => {
-                match (&result, self.job) {
-                    (Ok(()), Some(Job::Stopping)) => self.say(Tone::Good, "Server stopped, the world is saved".into()),
-                    (Ok(()), _) if self.status.whitelist == Some(true) => {
-                        self.say(Tone::Good, "Server is ready, only whitelisted players can join".into());
-                    }
-                    (Ok(()), _) => self.say(Tone::Good, "Server is ready, anyone can join".into()),
-                    (Err(error), _) => self.say(Tone::Bad, error.clone()),
+            Message::Log { lines, next: since } => {
+                let new = lines.len();
+                if since == 0 {
+                    self.console.lines.clear();
                 }
-                self.job = None;
-                self.progress = None;
-                self.download = None;
+                self.console.lines.extend(lines);
+                let extra = self.console.lines.len().saturating_sub(KEPT_LINES);
+                self.console.lines.drain(..extra);
+                // Someone reading older lines shouldn't have them move away
+                if self.console.scroll > 0 {
+                    self.console.scroll = (self.console.scroll + new).min(self.console.lines.len());
+                }
+            }
+            Message::Lost(error) => {
+                self.lost = Some(error);
+                // The service numbers its lines from zero again after a restart
+                self.interest.lock().unwrap_or_else(PoisonError::into_inner).log_next = 0;
+            }
+            Message::Versions(jar_type, versions) => {
+                self.versions = Some((jar_type, versions));
+                popup_step(self, |popup, app| popup.on_versions(app));
+            }
+            Message::Done(command, result) => {
+                self.working = self.working.saturating_sub(1);
+                if let Err(error) = &result {
+                    self.show(Tone::Bad, capitalized(error));
+                }
+                popup_step(self, |popup, app| popup.on_done(app, &command, &result));
             }
         }
     }
 
-    fn on_progress(&mut self, progress: Progress) {
-        match progress {
-            Progress::ConfigCreated(config) => self.config = Some(config),
-            Progress::Message(message) => {
-                self.download = None;
-                self.progress = None;
-                self.say(Tone::Info, message);
-            }
-            Progress::Download { done, total } => {
-                self.download = Some((done, total));
-                self.progress = Some(done as f64 / total.max(1) as f64);
-            }
-            Progress::Launched => {
-                self.launched = true;
-                self.download = None;
-                self.progress = None;
-            }
-            Progress::Log(line) => {
-                if let Some(percent) = percent(&line) {
-                    self.progress = Some(percent / 100.0);
-                }
-                self.say(Tone::Log, line);
-            }
+    /// Shows how jobs ended, whichever tab is open.
+    fn notice_news(&mut self) {
+        let Some(newest) = self.snapshot.activity.last().map(|entry| entry.number) else {
+            self.seen_activity.get_or_insert(0);
+            return;
+        };
+        // Nothing from before this login, and start over if the service did
+        let seen = self.seen_activity.filter(|seen| *seen <= newest + 1).unwrap_or(newest + 1);
+        let news = self.snapshot.activity.iter().rev().find(|entry| {
+            entry.number >= seen && matches!(entry.tone, Tone::Good | Tone::Bad)
+        });
+        if let Some(entry) = news.cloned() {
+            self.show(entry.tone, entry.text);
         }
+        self.seen_activity = Some(newest + 1);
     }
 
-    pub fn say(&mut self, tone: Tone, text: String) {
-        self.activity.push((tone, text));
-        if self.activity.len() > MAX_ACTIVITY {
-            self.activity.remove(0);
-        }
-    }
-
-    /// What the server is doing, including a start or stop that's only just begun.
-    pub fn phase(&self) -> Phase {
-        match self.job {
-            Some(Job::Starting) => Phase::Starting,
-            Some(Job::Stopping) => Phase::Stopping,
-            None => self.status.phase,
-        }
+    pub fn show(&mut self, tone: Tone, text: String) {
+        self.toast = Some((tone, text, Instant::now()));
     }
 
     pub fn is_animating(&self) -> bool {
-        matches!(self.phase(), Phase::Starting | Phase::Stopping) || self.versions.is_none()
+        matches!(self.snapshot.phase, Phase::Starting | Phase::Stopping)
+            || self.snapshot.main_job.is_some()
+            || self.snapshot.side_job.is_some()
+            || !self.loaded
+            || !self.popups.is_empty()
     }
 
-    /// Whether the running server still uses older settings than the ones shown.
-    pub fn restart_needed(&self) -> bool {
-        self.status.phase == Phase::Running
-            && self.job.is_none()
-            && self.status.launched.is_some()
-            && self.status.launched != self.config
+    fn clamp_focus(&mut self) {
+        let last = tabs::items(self).len().saturating_sub(1);
+        let focus = &mut self.focus[self.tab as usize];
+        *focus = (*focus).min(last);
+    }
+
+    pub fn focused(&self) -> Option<Act> {
+        tabs::items(self).get(self.focus[self.tab as usize]).cloned()
     }
 
     // ---- Input ----
@@ -272,401 +260,184 @@ impl App {
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if key.code == KeyCode::Char('c') {
-                self.request_quit();
+            match key.code {
+                KeyCode::Char('c') => self.quit = true,
+                KeyCode::Char('u') if self.popups.is_empty() && self.tab == Tab::Console => self.console.input.clear(),
+                _ => {}
             }
             return;
         }
-        if self.confirm.is_some() {
-            self.on_confirm_key(key.code);
-        } else if self.picker.is_some() {
-            self.on_picker_key(key.code);
-        } else {
-            self.on_main_key(key.code);
+        if !self.popups.is_empty() {
+            return popup_step(self, |popup, app| popup.on_key(app, key.code));
         }
-    }
-
-    fn on_main_key(&mut self, key: KeyCode) {
-        match key {
-            KeyCode::Char('q') | KeyCode::Esc => self.request_quit(),
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => self.move_focus(-1),
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.move_focus(1),
-            KeyCode::Left | KeyCode::Char('h') => self.change(self.focus, -1),
-            KeyCode::Right | KeyCode::Char('l') => self.change(self.focus, 1),
-            KeyCode::Enter | KeyCode::Char(' ') => self.activate(self.focus),
-            KeyCode::Char('s') => {
-                self.focus = Item::Power;
-                self.toggle_power();
-            }
+        match key.code {
+            KeyCode::Tab => self.open_tab(self.tab.next(1)),
+            KeyCode::BackTab => self.open_tab(self.tab.next(-1)),
+            code if self.tab == Tab::Console => self.on_console_key(code),
+            KeyCode::Char(digit @ '1'..='8') => self.open_tab(Tab::ALL[digit as usize - '1' as usize]),
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Up | KeyCode::Char('k') => self.move_focus(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_focus(1),
+            KeyCode::PageUp => self.move_focus(-10),
+            KeyCode::PageDown => self.move_focus(10),
+            KeyCode::Home => self.move_focus(isize::MIN / 2),
+            KeyCode::End => self.move_focus(isize::MAX / 2),
+            KeyCode::Left | KeyCode::Char('h') => self.act(-1),
+            KeyCode::Right | KeyCode::Char('l') => self.act(1),
+            KeyCode::Enter | KeyCode::Char(' ') => self.act(0),
             _ => {}
         }
     }
 
-    fn on_confirm_key(&mut self, key: KeyCode) {
-        let Some(confirm) = &mut self.confirm else { return };
-        match key {
-            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h' | 'l') => {
-                confirm.yes_focused = !confirm.yes_focused;
+    pub fn on_paste(&mut self, text: &str) {
+        let text: String = text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+        for character in text.chars() {
+            if !self.popups.is_empty() {
+                popup_step(self, |popup, app| popup.on_key(app, KeyCode::Char(character)));
+            } else if self.tab == Tab::Console {
+                self.on_console_key(KeyCode::Char(character));
             }
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                let yes = confirm.yes_focused;
-                self.answer(yes);
-            }
-            KeyCode::Char('y') => self.answer(true),
-            KeyCode::Char('n' | 'q') | KeyCode::Esc => self.answer(false),
-            _ => {}
         }
     }
 
-    fn on_picker_key(&mut self, key: KeyCode) {
-        let count = self.picker_versions().len();
-        let Some(picker) = &mut self.picker else { return };
-        let last = count.saturating_sub(1);
+    fn on_console_key(&mut self, key: KeyCode) {
+        let console = &mut self.console;
+        let recall = |console: &mut Console, index: Option<usize>| {
+            console.recalled = index;
+            console.input = index.and_then(|index| console.history.get(index)).cloned().unwrap_or_default();
+        };
         match key {
-            KeyCode::Esc => self.picker = None,
-            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
-            KeyCode::Down => picker.selected = (picker.selected + 1).min(last),
-            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
-            KeyCode::PageDown => picker.selected = (picker.selected + 10).min(last),
-            KeyCode::Home => picker.selected = 0,
-            KeyCode::End => picker.selected = last,
-            KeyCode::Tab => {
-                picker.snapshots = !picker.snapshots;
-                picker.selected = 0;
-            }
+            KeyCode::Char(character) if console.input.chars().count() < 500 => console.input.push(character),
             KeyCode::Backspace => {
-                picker.search.pop();
-                picker.selected = 0;
+                console.input.pop();
             }
-            KeyCode::Char(character) => {
-                picker.search.push(character);
-                picker.selected = 0;
+            KeyCode::Esc => {
+                console.input.clear();
+                console.scroll = 0;
             }
-            KeyCode::Enter => self.choose_version(),
+            KeyCode::Up if !console.history.is_empty() => {
+                let index = console.recalled.map_or(console.history.len() - 1, |index| index.saturating_sub(1));
+                recall(console, Some(index));
+            }
+            KeyCode::Down => {
+                let index = console.recalled.map(|index| index + 1).filter(|index| *index < console.history.len());
+                recall(console, index);
+            }
+            KeyCode::PageUp => console.scroll = (console.scroll + 10).min(console.lines.len()),
+            KeyCode::PageDown => console.scroll = console.scroll.saturating_sub(10),
+            KeyCode::Home => console.scroll = console.lines.len(),
+            KeyCode::End => console.scroll = 0,
+            KeyCode::Enter if !console.input.trim().is_empty() => {
+                let command = std::mem::take(&mut console.input);
+                if console.history.last() != Some(&command) {
+                    console.history.push(command.clone());
+                }
+                console.recalled = None;
+                console.scroll = 0;
+                self.send(Command::Console(command));
+            }
             _ => {}
         }
     }
 
     pub fn on_mouse(&mut self, mouse: MouseEvent) {
         let scroll = match mouse.kind {
-            MouseEventKind::ScrollUp => KeyCode::Up,
-            MouseEventKind::ScrollDown => KeyCode::Down,
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::ScrollDown => 1,
             MouseEventKind::Down(MouseButton::Left) => {
                 let position = Position::new(mouse.column, mouse.row);
                 let hit = self.targets.iter().rev().find(|(area, _)| area.contains(position));
                 if let Some((_, target)) = hit {
-                    self.on_click(*target);
+                    self.on_click(target.clone());
                 }
                 return;
             }
             _ => return,
         };
-        if self.confirm.is_none() && self.picker.is_some() {
-            self.on_picker_key(scroll);
+        if !self.popups.is_empty() {
+            let key = if scroll < 0 { KeyCode::Up } else { KeyCode::Down };
+            popup_step(self, |popup, app| popup.on_scroll(app, key));
+        } else if self.tab == Tab::Console {
+            let console = &mut self.console;
+            console.scroll = console.scroll.saturating_add_signed(-scroll * 3).min(console.lines.len());
+        } else {
+            self.move_focus(scroll);
         }
     }
 
     fn on_click(&mut self, target: Target) {
         match target {
-            Target::Item(item) => {
-                self.focus = item;
-                self.activate(item);
+            Target::Tab(tab) => self.open_tab(tab),
+            Target::Item(index) => {
+                self.focus[self.tab as usize] = index;
+                self.act(0);
             }
-            Target::PickerRow(row) => {
-                if let Some(picker) = &mut self.picker {
-                    picker.selected = row;
-                    self.choose_version();
-                }
-            }
-            Target::Confirm(yes) => self.answer(yes),
+            Target::Act(act) => tabs::act(self, act, 0),
+            Target::Popup(index) => popup_step(self, |popup, app| popup.on_click(app, index)),
         }
     }
 
-    // ---- Actions ----
+    fn open_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.clamp_focus();
+    }
 
     fn move_focus(&mut self, step: isize) {
-        self.focus = cycled(&Item::ALL, self.focus, step);
-    }
-
-    fn activate(&mut self, item: Item) {
-        match item {
-            Item::Power => self.toggle_power(),
-            Item::Version => self.open_picker(),
-            _ => self.change(item, 1),
-        }
-    }
-
-    fn change(&mut self, item: Item, step: isize) {
-        let Some(mut config) = self.config.clone() else { return };
-        match item {
-            Item::Power => return,
-            Item::Version => return self.open_picker(),
-            Item::JarType => config.server.jar_type = cycled(JarType::ALL, config.server.jar_type, step),
-            Item::Difficulty => {
-                config.gameplay.difficulty = cycled(Difficulty::ALL, config.gameplay.difficulty, step);
-            }
-            Item::Gamemode => config.gameplay.gamemode = cycled(Gamemode::ALL, config.gameplay.gamemode, step),
-            Item::ForceGamemode => config.gameplay.force_gamemode = !config.gameplay.force_gamemode,
-            Item::Hardcore => config.gameplay.hardcore = !config.gameplay.hardcore,
-        }
-        self.save(config);
-    }
-
-    fn save(&mut self, config: Config) {
-        if self.config.as_ref() == Some(&config) {
+        let count = tabs::items(self).len();
+        if count == 0 {
             return;
         }
-        match cfgmaker::save_config(&config) {
-            Ok(()) => self.config = Some(config),
-            Err(error) => self.say(Tone::Bad, format!("{error:#}")),
-        }
-    }
-
-    fn open_picker(&mut self) {
-        if self.config.is_none() && self.config_broken {
-            return;
-        }
-        if matches!(self.versions, Some(Err(_))) {
-            self.fetch_versions();
-        }
-        let current = self.config.as_ref().map(|config| config.server.version.clone());
-        // Start with snapshots shown only if one is in use
-        let snapshots = match &self.versions {
-            Some(Ok(versions)) => versions
-                .iter()
-                .any(|version| Some(&version.version_id) == current.as_ref() && version.version_type != "release"),
-            _ => false,
+        let focus = &mut self.focus[self.tab as usize];
+        *focus = match step {
+            // Single steps wrap around, bigger ones stop at the ends
+            -1 if *focus == 0 => count - 1,
+            1 if *focus == count - 1 => 0,
+            _ => focus.saturating_add_signed(step).min(count - 1),
         };
-        self.picker = Some(Picker { snapshots, ..Default::default() });
-        let selected = self.picker_versions().iter().position(|version| Some(&version.version_id) == current.as_ref());
-        if let Some(picker) = &mut self.picker {
-            picker.selected = selected.unwrap_or(0);
+    }
+
+    /// Uses the focused item. The step tells which way to change it, zero means it was pressed.
+    fn act(&mut self, step: isize) {
+        if let Some(act) = self.focused() {
+            tabs::act(self, act, step);
         }
     }
+}
 
-    /// The versions matching the picker's search and filter, newest first.
-    pub fn picker_versions(&self) -> Vec<&JarVersion> {
-        let (Some(picker), Some(Ok(versions))) = (&self.picker, &self.versions) else { return vec![] };
-        versions
-            .iter()
-            .filter(|version| picker.snapshots || version.version_type == "release")
-            .filter(|version| version.version_id.contains(&picker.search))
-            .collect()
-    }
-
-    fn choose_version(&mut self) {
-        let Some(picker) = &self.picker else { return };
-        let Some(version) = self.picker_versions().get(picker.selected).map(|version| version.version_id.clone())
-        else {
-            return;
-        };
-        self.picker = None;
-        match &self.status.installed_version {
-            Some(installed) if self.status.world_exists && self.is_older(&version, installed) => {
-                self.confirm = Some(Confirm {
-                    title: "Older version",
-                    text: format!(
-                        "Your world was last used with {installed}. Opening it in {version} can permanently damage it."
-                    ),
-                    yes: "Use anyway",
-                    yes_focused: false,
-                    action: Action::SetVersion(version),
-                });
-            }
-            _ => self.set_version(version),
-        }
-    }
-
-    fn is_older(&self, version: &str, than: &str) -> bool {
-        let Some(Ok(versions)) = &self.versions else { return false };
-        let position = |id: &str| versions.iter().position(|version| version.version_id == id);
-        matches!((position(version), position(than)), (Some(a), Some(b)) if a > b)
-    }
-
-    fn set_version(&mut self, version: String) {
-        if let Some(mut config) = self.config.clone() {
-            config.server.version = version;
-            self.save(config);
-        }
-    }
-
-    fn toggle_power(&mut self) {
-        if self.job.is_some() {
-            return;
-        }
-        match self.status.phase {
-            Phase::Stopping => {}
-            Phase::Stopped => self.run_job(Job::Starting),
-            Phase::Starting | Phase::Running => match self.status.players {
-                Some(players) if players.online > 0 => {
-                    let plural = if players.online == 1 { "player is" } else { "players are" };
-                    self.confirm = Some(Confirm {
-                        title: "Stop server",
-                        text: format!("{} {plural} online and will be disconnected.", players.online),
-                        yes: "Stop server",
-                        yes_focused: false,
-                        action: Action::Stop,
-                    });
-                }
-                _ => self.run_job(Job::Stopping),
-            },
-        }
-    }
-
-    fn run_job(&mut self, job: Job) {
-        self.job = Some(job);
-        self.launched = false;
-        self.activity.clear();
-        self.say(Tone::Info, if job == Job::Starting { "Preparing the server" } else { "Saving and stopping" }.into());
-        let sender = self.sender.clone();
-        thread::spawn(move || {
-            let result = match job {
-                Job::Starting => start::start(|progress| {
-                    sender.send(Message::Progress(progress)).ok();
-                }),
-                Job::Stopping => session::stop(),
+/// Sends commands one after the other, so quick changes arrive in the order they were made.
+fn spawn_command_worker(queue: Receiver<Command>, sender: Sender<Message>) {
+    thread::spawn(move || {
+        let mut client = Client::default();
+        for command in queue {
+            let result = match client.request(&Request::Do(command.clone())) {
+                Ok(Response::Done) => Ok(()),
+                Ok(Response::Error(error)) => Err(error),
+                Ok(_) => Err("unexpected reply".into()),
+                Err(error) => Err(format!("{error:#}")),
             };
-            // Refresh the status first, so the screen never flashes back to the old state
-            if let Ok(status) = status::read() {
-                sender.send(Message::Status(status)).ok();
+            // Show the outcome at once instead of at the next refresh
+            if let Ok(Response::Snapshot(snapshot)) = client.request(&Request::Snapshot { diagnostics: false }) {
+                sender.send(Message::Snapshot(snapshot)).ok();
             }
-            sender.send(Message::JobDone(result.map_err(|error| format!("{error:#}")))).ok();
-        });
-    }
+            if sender.send(Message::Done(command, result)).is_err() {
+                return;
+            }
+        }
+    });
+}
 
-    fn request_quit(&mut self) {
-        if self.job == Some(Job::Starting) && !self.launched {
-            self.confirm = Some(Confirm {
-                title: "Still preparing",
-                text: "The server hasn't launched yet. Leaving now cancels the start.".into(),
-                yes: "Leave",
-                yes_focused: false,
-                action: Action::Quit,
-            });
-        } else {
-            self.quit = true;
-        }
-    }
-
-    fn answer(&mut self, yes: bool) {
-        let Some(confirm) = self.confirm.take() else { return };
-        if !yes {
-            return;
-        }
-        match confirm.action {
-            Action::Stop if self.job.is_none() => self.run_job(Job::Stopping),
-            Action::Stop => {}
-            Action::Quit => self.quit = true,
-            Action::SetVersion(version) => self.set_version(version),
-        }
+/// Lets the topmost popup react, then keeps, closes or replaces it.
+fn popup_step(app: &mut App, react: impl FnOnce(&mut Popup, &mut App) -> Step) {
+    let Some(mut popup) = app.popups.pop() else { return };
+    let depth = app.popups.len();
+    match react(&mut popup, app) {
+        // Anything it opened belongs on top of it
+        Step::Stay => app.popups.insert(depth, popup),
+        Step::Close => {}
     }
 }
 
-fn cycled<T: Copy + PartialEq>(options: &[T], current: T, step: isize) -> T {
-    let index = options.iter().position(|option| *option == current).unwrap_or(0) as isize;
-    options[(index + step).rem_euclid(options.len() as isize) as usize]
-}
-
-/// Finds a percentage in a log line such as `Preparing spawn area: 45%`.
-fn percent(line: &str) -> Option<f64> {
-    let before = &line[..line.find('%')?];
-    let digits = before.rsplit(|character: char| !character.is_ascii_digit()).next()?;
-    digits.parse().ok().filter(|percent| *percent <= 100.0)
-}
-
-/// Shows an option as `Survival` rather than `survival`.
-pub fn capitalized(value: impl Display) -> String {
-    let value = value.to_string();
-    let mut characters = value.chars();
+pub fn capitalized(text: &str) -> String {
+    let mut characters = text.chars();
     characters.next().map(|first| first.to_uppercase().chain(characters).collect()).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::ping::Players;
-
-    fn version(id: &str, kind: &str) -> JarVersion {
-        JarVersion { version_id: id.into(), version_type: kind.into(), released: String::new(), jar_info_url: String::new() }
-    }
-
-    fn app() -> App {
-        let mut app = App::new();
-        app.versions = Some(Ok(vec![
-            version("26.4.1", "release"),
-            version("26.4.1-rc-4", "snapshot"),
-            version("1.21.11", "release"),
-            version("1.12.2", "release"),
-        ]));
-        app.config = Some(toml::from_str("[server]\nversion = \"1.21.11\"").unwrap());
-        app
-    }
-
-    fn press(app: &mut App, code: KeyCode) {
-        app.on_key(KeyEvent::from(code));
-    }
-
-    #[test]
-    fn focus_wraps_around() {
-        let mut app = app();
-        press(&mut app, KeyCode::Up);
-        assert_eq!(app.focus, Item::Hardcore);
-        press(&mut app, KeyCode::Down);
-        assert_eq!(app.focus, Item::Power);
-    }
-
-    #[test]
-    fn picker_filters_and_starts_at_the_current_version() {
-        let mut app = app();
-        app.open_picker();
-        assert_eq!(app.picker.as_ref().unwrap().selected, 1);
-        assert_eq!(app.picker_versions().len(), 3);
-        press(&mut app, KeyCode::Tab);
-        assert_eq!(app.picker_versions().len(), 4);
-        "26.4".chars().for_each(|character| press(&mut app, KeyCode::Char(character)));
-        assert_eq!(app.picker_versions().len(), 2);
-    }
-
-    #[test]
-    fn older_versions_need_confirmation_only_with_a_world() {
-        let mut app = app();
-        app.status.installed_version = Some("1.21.11".into());
-        app.status.world_exists = true;
-        app.open_picker();
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(app.confirm.as_ref().unwrap().action, Action::SetVersion("1.12.2".into()));
-        press(&mut app, KeyCode::Enter); // "no" is focused
-        assert!(app.confirm.is_none());
-        assert_eq!(app.config.unwrap().server.version, "1.21.11");
-    }
-
-    #[test]
-    fn stopping_asks_first_when_players_are_online() {
-        let mut app = app();
-        app.status.phase = Phase::Running;
-        app.status.players = Some(Players { online: 2, max: 20 });
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(app.confirm.as_ref().unwrap().action, Action::Stop);
-        assert!(app.job.is_none());
-    }
-
-    #[test]
-    fn quitting_asks_only_before_the_launch() {
-        let mut app = app();
-        app.job = Some(Job::Starting);
-        press(&mut app, KeyCode::Char('q'));
-        assert!(!app.quit && app.confirm.is_some());
-        press(&mut app, KeyCode::Esc);
-        app.on_message(Message::Progress(Progress::Launched));
-        press(&mut app, KeyCode::Char('q'));
-        assert!(app.quit);
-    }
-
-    #[test]
-    fn reads_percentages() {
-        assert_eq!(percent("[x] [Server thread/INFO]: Preparing spawn area: 45%"), Some(45.0));
-        assert_eq!(percent("no percentage"), None);
-        assert_eq!(percent("%"), None);
-    }
 }

@@ -1,18 +1,24 @@
-use std::time::Duration;
+use std::collections::VecDeque;
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
-use ratatui::style::{Color, Modifier};
+use ratatui::style::Color;
 
-use super::app::{App, Item, Target, Tone, capitalized};
+use super::app::{App, Target};
+use super::popup::{printable, sftp_address};
+use super::tabs::{self, Act, COMMON, Control, TIMERS, Tab, control};
 use super::theme::*;
 use super::widgets::*;
-use crate::server::status::Phase;
+use crate::addons;
+use crate::protocol::{Phase, Tone};
+use crate::provisioner::cfgmaker::JarType;
+use crate::server::players::List;
+use crate::worlds::WorldState;
+use crate::worlds::archive::{RESERVED_SPACE, size_text};
 
 const MIN_WIDTH: u16 = 64;
 const MIN_HEIGHT: u16 = 20;
-const SPINNER: [&str; 8] = ["⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽", "⣾"];
 const SPLASHES: [&str; 6] = [
     "Freshly mined!",
     "Creeper-proof console!",
@@ -36,82 +42,267 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         return;
     }
 
-    let roomy = area.height >= 32;
+    let roomy = area.height >= 34;
     let [header_area, body, footer] =
         Layout::vertical([Constraint::Length(if roomy { 6 } else { 3 }), Constraint::Min(0), Constraint::Length(1)])
             .areas(area);
     header(buffer, header_area, SPLASHES[std::process::id() as usize % SPLASHES.len()]);
 
     let [sidebar, main] = Layout::horizontal([Constraint::Length(17), Constraint::Min(0)]).areas(body);
-    draw_sidebar(buffer, sidebar);
+    draw_sidebar(app, buffer, sidebar);
     let main = if roomy { main.inner(Margin::new(1, 1)) } else { main };
-    draw_server_tab(app, buffer, main, u16::from(roomy));
+    let gap = u16::from(roomy);
+    match app.tab {
+        _ if !app.loaded => {
+            let message = match &app.lost {
+                Some(_) => format!("{} Waiting for the server manager to start", spinner(app.tick)),
+                None => format!("{} Connecting", spinner(app.tick)),
+            };
+            text_centered(buffer, main, main.y + main.height / 2, &message, GOLD, true);
+        }
+        Tab::Server => draw_server(app, buffer, main, gap),
+        Tab::Console => draw_console(app, buffer, main),
+        Tab::Players => draw_players(app, buffer, main, gap),
+        Tab::Worlds => draw_worlds(app, buffer, main, gap),
+        Tab::Backups => draw_backups(app, buffer, main, gap),
+        Tab::Addons => draw_addons(app, buffer, main, gap),
+        Tab::Settings => draw_settings(app, buffer, main),
+        Tab::Diagnostics => draw_diagnostics(app, buffer, main, gap),
+    }
+
+    // Popups are taken out while they draw, as they need the rest of the app
+    let popups = std::mem::take(&mut app.popups);
+    if let Some(popup) = popups.last() {
+        popup.draw(app, buffer, body);
+    }
+    app.popups = popups;
+    draw_toast(app, buffer, body);
     draw_footer(app, buffer, footer);
-
-    if app.picker.is_some() {
-        draw_picker(app, buffer, body);
-    }
-    if app.confirm.is_some() {
-        draw_confirm(app, buffer, body);
-    }
 }
 
-fn draw_sidebar(buffer: &mut Buffer, area: Rect) {
+fn draw_sidebar(app: &mut App, buffer: &mut Buffer, area: Rect) {
     fill(buffer, area, PANEL_DARK);
-    let tab = Rect::new(area.x, area.y + 1, area.width, 3);
-    raised(buffer, tab, GREEN_SURFACE);
-    text(buffer, tab.x + 2, tab.y + 1, tab.width - 3, "■ Server", TEXT, true);
+    let jar_type = tabs::jar_type(app);
+    let tall = area.height >= Tab::ALL.len() as u16 * 3;
+    for (index, tab) in Tab::ALL.into_iter().enumerate() {
+        let selected = tab == app.tab;
+        let height = if tall { 3 } else { 1 };
+        let top = area.y + index as u16 * height + if tall { 0 } else { 1 };
+        let line = Rect::new(area.x, top, area.width, height).intersection(area);
+        if selected && tall {
+            raised(buffer, line, GREEN_SURFACE);
+        } else if selected {
+            fill(buffer, line, GRASS_DARK);
+        }
+        let label = format!("{} {}", if selected { "■" } else { "·" }, tab.label(jar_type));
+        let y = line.y + line.height / 2;
+        text(buffer, line.x + 2, y, line.width - 3, &label, if selected { TEXT } else { MUTED }, selected);
+        app.targets.push((line, Target::Tab(tab)));
+    }
 }
 
-fn draw_server_tab(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
-    let settings_height = Item::SETTINGS.len() as u16 + 2;
-    let [status, power, settings, activity] = Layout::vertical([
-        Constraint::Length(5),
-        Constraint::Length(3),
-        Constraint::Length(settings_height),
-        Constraint::Min(0),
-    ])
-    .spacing(gap)
-    .areas(area);
+/// Explains why nothing's changing, or how something ended.
+fn draw_toast(app: &App, buffer: &mut Buffer, area: Rect) {
+    let lost = app.lost.as_ref().filter(|_| app.loaded).map(|_| "Lost the connection to the server manager, trying again".to_string());
+    let (tone, message) = match (&lost, &app.toast) {
+        (Some(message), _) => (Tone::Bad, message),
+        (None, Some((tone, message, _))) => (*tone, message),
+        _ => return,
+    };
+    let width = (area.width - 4).min(60);
+    let mut lines = wrap(message, usize::from(width) - 6);
+    lines.truncate(6);
+    let used = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0) as u16 + 6;
+    let height = lines.len() as u16 + 2;
+    let spot = Rect::new(area.right() - used - 1, area.bottom().saturating_sub(height + 1), used, height);
+    let surface = if tone == Tone::Bad { RED_SURFACE } else { GREEN_SURFACE };
+    raised(buffer, spot, surface);
+    for (row, line) in lines.iter().enumerate() {
+        text(buffer, spot.x + 3, spot.y + 1 + row as u16, used - 4, line, TEXT, true);
+    }
+}
+
+fn draw_footer(app: &App, buffer: &mut Buffer, area: Rect) {
+    fill(buffer, area, PANEL_DARK);
+    let keys: &[(&str, &str)] = match (app.popups.last(), app.tab) {
+        (Some(popup), _) => popup.keys(),
+        (_, Tab::Console) => &[("Enter", "send"), ("▲ ▼", "history"), ("PgUp PgDn", "scroll"), ("Tab", "next tab"), ("Ctrl+C", "disconnect")],
+        (_, Tab::Diagnostics) => &[("Tab", "next tab"), ("Q", "disconnect")],
+        _ => &[("Tab", "next tab"), ("▲ ▼", "move"), ("Enter", "select"), ("Q", "disconnect")],
+    };
+    let mut x = area.x + 1;
+    for (key, action) in keys {
+        x = text(buffer, x, area.y, area.right().saturating_sub(x), key, GRASS_LIGHT, true);
+        x = text(buffer, x + 1, area.y, area.right().saturating_sub(x + 1), action, MUTED, false) + 3;
+    }
+    // Whatever's going on stays visible in every tab
+    let job = app.snapshot.side_job.as_ref().or(app.snapshot.main_job.as_ref());
+    let status = match job {
+        Some(job) => {
+            let percent = job.progress.map(|progress| format!(" {:.0}%", progress * 100.0)).unwrap_or_default();
+            format!("{} {}{percent}", spinner(app.tick), job.title)
+        }
+        None => return,
+    };
+    let start = area.right().saturating_sub(status.chars().count() as u16 + 1);
+    if start > x {
+        text(buffer, start, area.y, area.width, &status, GOLD, true);
+    }
+}
+
+fn is_focused(app: &App, act: &Act) -> bool {
+    app.popups.is_empty() && app.focused().as_ref() == Some(act)
+}
+
+fn index_of(app: &App, act: &Act) -> usize {
+    tabs::items(app).iter().position(|item| item == act).unwrap_or(0)
+}
+
+/// A button for one of the tab's items.
+fn item_button(app: &mut App, buffer: &mut Buffer, area: Rect, label: &str, surface: Surface, act: Act) {
+    button(buffer, area, label, surface, is_focused(app, &act));
+    app.targets.push((area, Target::Item(index_of(app, &act))));
+}
+
+/// One line of a list: something to select, or a heading between them.
+enum Line {
+    Item(Act),
+    Heading(String),
+    Gap,
+}
+
+/// Draws the part of a list around the focused line, and lets the caller fill in each one.
+fn draw_list(app: &mut App, buffer: &mut Buffer, area: Rect, lines: &[Line], draw: impl Fn(&mut App, &mut Buffer, Rect, &Act, bool)) {
+    let height = usize::from(area.height);
+    if height == 0 {
+        return;
+    }
+    let focused = app.focused();
+    let position = lines.iter().position(|line| matches!(line, Line::Item(act) if Some(act) == focused.as_ref()));
+    let scroll = &mut app.scroll[app.tab as usize];
+    match position {
+        // Headings above the first item stay in view with it
+        Some(position) if !lines[..position].iter().any(|line| matches!(line, Line::Item(_))) => *scroll = 0,
+        Some(position) => *scroll = (*scroll).clamp((position + 1).saturating_sub(height), position),
+        None => *scroll = 0,
+    }
+    *scroll = (*scroll).min(lines.len().saturating_sub(height));
+    let first = *scroll;
+    let wide = lines.len() > height;
+    let popups_closed = app.popups.is_empty();
+    for (row, line) in lines.iter().skip(first).take(height).enumerate() {
+        let spot = Rect::new(area.x, area.y + row as u16, area.width - u16::from(wide), 1);
+        match line {
+            Line::Gap => {}
+            Line::Heading(heading) => {
+                text(buffer, spot.x + 2, spot.y, spot.width - 2, heading, GOLD, true);
+            }
+            Line::Item(act) => {
+                let focused = popups_closed && Some(act) == focused.as_ref();
+                if focused {
+                    fill(buffer, spot, ROW_SELECTED);
+                    text(buffer, spot.x, spot.y, 1, "▌", GRASS_LIGHT, false);
+                }
+                app.targets.push((spot, Target::Item(index_of(app, act))));
+                draw(app, buffer, spot, act, focused);
+            }
+        }
+    }
+    scrollbar(buffer, area, first, lines.len());
+}
+
+/// The space for rows inside a panel, which reach closer to its edges than text does.
+fn row_area(panel: Rect) -> Rect {
+    Rect::new(panel.x - 2, panel.y, panel.width + 4, panel.height)
+}
+
+// ---- Server ----
+
+fn draw_server(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
+    let [status, power, version, activity] =
+        Layout::vertical([Constraint::Length(6), Constraint::Length(3), Constraint::Length(4), Constraint::Min(0)])
+            .spacing(gap)
+            .areas(area);
     draw_status(app, buffer, status);
-    draw_power(app, buffer, power);
-    draw_settings(app, buffer, settings);
+
+    let phase = app.snapshot.phase;
+    let busy = app.snapshot.main_job.is_some();
+    let (label, surface) = match phase {
+        Phase::Stopped if busy => ("Cancel", STONE_SURFACE),
+        Phase::Stopped => ("Start Server", GREEN_SURFACE),
+        Phase::Starting => ("Cancel", RED_SURFACE),
+        Phase::Running => ("Stop Server", RED_SURFACE),
+        Phase::Stopping if busy => ("Stopping...", STONE_SURFACE),
+        Phase::Stopping => ("Force Stop", RED_SURFACE),
+    };
+    if phase == Phase::Running {
+        let [stop, restart] = Layout::horizontal([Constraint::Fill(2), Constraint::Fill(1)]).spacing(1).areas(power);
+        item_button(app, buffer, stop, label, surface, Act::Power);
+        item_button(app, buffer, restart, "Restart", STONE_SURFACE, Act::Restart);
+    } else {
+        item_button(app, buffer, power, label, surface, Act::Power);
+    }
+
+    let inner = panel(buffer, version, "Version");
+    if app.snapshot.restart_needed {
+        text_right(buffer, version.right() - 2, version.y, " Restart to apply ", SPLASH, true);
+    }
+    let lines = [Line::Item(Act::JarType), Line::Item(Act::Version)];
+    draw_list(app, buffer, row_area(inner), &lines, |app, buffer, line, act, focused| {
+        let server = app.snapshot.config.as_ref().map(|config| &config.server);
+        let (label, value, color) = match act {
+            Act::JarType => ("Jar type", server.map(|server| server.jar_type.to_string()), TEXT),
+            _ => ("Minecraft", server.map(|server| server.version.clone()), DIAMOND),
+        };
+        text(buffer, line.x + 2, line.y, 14, label, if focused { TEXT } else { MUTED }, focused);
+        let missing = if app.snapshot.config_error.is_some() { "invalid config" } else { "loading..." };
+        let color = if value.is_some() { color } else { FAINT };
+        text(buffer, line.x + 16, line.y, 26, value.as_deref().unwrap_or(missing), color, true);
+        if focused {
+            text_right(buffer, line.right() - 2, line.y, "Enter to change", MUTED, false);
+        }
+    });
     draw_activity(app, buffer, activity);
 }
 
 fn draw_status(app: &App, buffer: &mut Buffer, area: Rect) {
     let inner = panel(buffer, area, "Status");
-    let status = &app.status;
-    let phase = app.phase();
-    let spinner = SPINNER[app.tick % SPINNER.len()];
+    let snapshot = &app.snapshot;
+    let phase = snapshot.phase;
+    let preparing = phase == Phase::Stopped && snapshot.main_job.as_ref().is_some_and(|job| job.title.contains("tarting"));
     let (icon, name, color) = match phase {
+        _ if preparing => (spinner(app.tick), "Preparing", GOLD),
+        Phase::Stopped if snapshot.crash.is_some() => ("●", "Crashed", BAD),
         Phase::Stopped => ("●", "Stopped", BAD),
-        Phase::Starting => (spinner, "Starting", GOLD),
+        Phase::Starting => (spinner(app.tick), "Starting", GOLD),
         Phase::Running => ("●", "Running", GOOD),
-        Phase::Stopping => (spinner, "Stopping", GOLD),
+        Phase::Stopping => (spinner(app.tick), "Stopping", GOLD),
     };
     let x = text(buffer, inner.x, inner.y, 2, icon, color, true);
     text(buffer, x + 1, inner.y, 20, name, color, true);
 
     // While running, show what's actually running rather than what's selected
-    let config = status.launched.as_ref().filter(|_| phase == Phase::Running).or(app.config.as_ref());
-    if let Some(config) = config {
-        let label = format!("{} {}", capitalized(config.server.jar_type), config.server.version);
-        text(buffer, inner.x, inner.y + 1, inner.width / 2 - 1, &label, TEXT, false);
+    let selected = snapshot.config.as_ref().map(|config| &config.server);
+    let half = inner.width / 2 - 1;
+    if let Some(server) = snapshot.launched.as_ref().filter(|_| phase != Phase::Stopped).or(selected) {
+        text(buffer, inner.x, inner.y + 1, half, &format!("{} {}", server.jar_type, server.version), TEXT, false);
     }
-    let detail = match phase {
-        Phase::Running => format!("Up {}", duration(status.uptime)),
-        _ => String::new(),
+    text(buffer, inner.x, inner.y + 2, half, &format!("World {}", snapshot.active_world), MUTED, false);
+    let low = snapshot.stats.disk_total > 0 && snapshot.stats.disk_free < RESERVED_SPACE * 4;
+    let (detail, color) = match phase {
+        _ if low => (format!("Only {} of disk space left!", size_text(snapshot.stats.disk_free)), BAD),
+        Phase::Running => (format!("Up {}", duration(snapshot.uptime)), MUTED),
+        _ => (String::new(), MUTED),
     };
-    text(buffer, inner.x, inner.y + 2, inner.width / 2 - 1, &detail, MUTED, false);
+    text(buffer, inner.x, inner.y + 3, half, &detail, color, low);
 
     let label_x = inner.x + inner.width / 2;
     let value_x = label_x + 11;
     let width = inner.right().saturating_sub(value_x);
-    for (row, label) in ["Players", "Whitelist", "Port"].iter().enumerate() {
+    for (row, label) in ["Players", "Whitelist", "Port", "Memory"].iter().enumerate() {
         text(buffer, label_x, inner.y + row as u16, 10, label, MUTED, false);
     }
-    match status.players.filter(|_| phase == Phase::Running) {
+    match snapshot.players.filter(|_| phase == Phase::Running) {
         Some(players) => {
             let count = format!("{} / {}", players.online, players.max);
             let color = if players.online > 0 { GOOD } else { TEXT };
@@ -125,93 +316,19 @@ fn draw_status(app: &App, buffer: &mut Buffer, area: Rect) {
             text(buffer, value_x, inner.y, width, value, FAINT, false);
         }
     }
-    let (whitelist, color) = match status.whitelist {
-        Some(true) => ("Enabled", GOOD),
-        Some(false) => ("Disabled", TEXT),
+    let (whitelist, color) = match snapshot.whitelist {
+        Some(true) => ("On", GOOD),
+        Some(false) => ("Off", TEXT),
         None => ("-", FAINT),
     };
     text(buffer, value_x, inner.y + 1, width, whitelist, color, true);
-    text(buffer, value_x, inner.y + 2, width, &status.port.to_string(), TEXT, false);
-}
-
-fn draw_power(app: &mut App, buffer: &mut Buffer, area: Rect) {
-    let (label, surface) = match app.phase() {
-        Phase::Stopped => ("Start Server", GREEN_SURFACE),
-        Phase::Starting if app.job.is_some() => ("Starting...", STONE_SURFACE),
-        Phase::Starting | Phase::Running => ("Stop Server", RED_SURFACE),
-        Phase::Stopping => ("Stopping...", STONE_SURFACE),
+    text(buffer, value_x, inner.y + 2, width, &snapshot.minecraft_port, TEXT, false);
+    let used = snapshot.stats.server_memory.back().copied().filter(|_| phase != Phase::Stopped);
+    let memory = match used {
+        Some(used) => format!("{} / {}", gibibytes(used), gibibytes(snapshot.memory_limit)),
+        None => gibibytes(snapshot.memory_limit),
     };
-    button(buffer, area, label, surface, app.focus == Item::Power);
-    app.targets.push((area, Target::Item(Item::Power)));
-}
-
-fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
-    let inner = panel(buffer, area, "Settings");
-    if app.restart_needed() {
-        text_right(buffer, area.right() - 2, area.y, " Restart to apply ", SPLASH, true);
-    }
-    for (row, item) in Item::SETTINGS.iter().enumerate() {
-        let line = Rect::new(area.x + 1, inner.y + row as u16, area.width - 2, 1);
-        draw_setting(app, buffer, line, *item);
-        app.targets.push((line, Target::Item(*item)));
-    }
-}
-
-fn draw_setting(app: &App, buffer: &mut Buffer, line: Rect, item: Item) {
-    let focused = app.focus == item;
-    if focused {
-        fill(buffer, line, ROW_SELECTED);
-        text(buffer, line.x, line.y, 1, "▌", GRASS_LIGHT, false);
-    }
-    let label = match item {
-        Item::Power => "",
-        Item::Version => "Version",
-        Item::JarType => "Jar type",
-        Item::Difficulty => "Difficulty",
-        Item::Gamemode => "Gamemode",
-        Item::ForceGamemode => "Force gamemode",
-        Item::Hardcore => "Hardcore",
-    };
-    let label_color = if focused { TEXT } else { MUTED };
-    text(buffer, line.x + 2, line.y, 16, label, label_color, focused);
-
-    let Some(config) = &app.config else {
-        let reason = if app.config_broken { "invalid config" } else { "loading..." };
-        text(buffer, line.x + 20, line.y, 16, reason, FAINT, false);
-        return;
-    };
-    let gameplay = &config.gameplay;
-    let toggle = |on: bool| if on { ("□■ On".to_string(), GOOD) } else { ("■□ Off".to_string(), MUTED) };
-    let (value, color) = match item {
-        Item::Power => return,
-        Item::Version => (config.server.version.clone(), DIAMOND),
-        Item::JarType => (capitalized(config.server.jar_type), TEXT),
-        Item::Difficulty => (capitalized(gameplay.difficulty), TEXT),
-        Item::Gamemode => (capitalized(gameplay.gamemode), TEXT),
-        Item::ForceGamemode => toggle(gameplay.force_gamemode),
-        Item::Hardcore => toggle(gameplay.hardcore),
-    };
-    let arrows = focused && matches!(item, Item::JarType | Item::Difficulty | Item::Gamemode);
-    if arrows {
-        text(buffer, line.x + 18, line.y, 1, "◀", GRASS_LIGHT, false);
-    }
-    let end = text(buffer, line.x + 20, line.y, 16, &value, color, focused);
-    if arrows {
-        text(buffer, end + 1, line.y, 1, "▶", GRASS_LIGHT, false);
-    }
-    if focused {
-        let hint = match item {
-            Item::Version => "Enter to choose",
-            Item::JarType => "More coming soon",
-            Item::ForceGamemode => "Reset mode on join",
-            Item::Hardcore => "New worlds only",
-            _ => "",
-        };
-        let space = line.right().saturating_sub(end + 4) as usize;
-        if hint.len() <= space {
-            text_right(buffer, line.right() - 1, line.y, hint, MUTED, false);
-        }
-    }
+    text(buffer, value_x, inner.y + 3, width, &memory, TEXT, false);
 }
 
 fn draw_activity(app: &App, buffer: &mut Buffer, area: Rect) {
@@ -219,24 +336,22 @@ fn draw_activity(app: &App, buffer: &mut Buffer, area: Rect) {
         return;
     }
     let inner = panel(buffer, area, "Activity");
-    let working = app.job.is_some();
-    let rows = (inner.height - u16::from(working)) as usize;
+    let job = app.snapshot.main_job.as_ref().or(app.snapshot.side_job.as_ref());
+    let rows = usize::from(inner.height - u16::from(job.is_some()));
 
-    if app.activity.is_empty() && !working {
+    if app.snapshot.activity.is_empty() && job.is_none() {
         text(buffer, inner.x, inner.y, inner.width, "Nothing going on yet", FAINT, false);
     }
     let mut lines: Vec<(Color, String)> = vec![];
-    for (tone, message) in app.activity.iter().rev() {
-        let (prefix, color) = match tone {
+    for entry in app.snapshot.activity.iter().rev() {
+        let (prefix, color) = match entry.tone {
             Tone::Info => ("› ", TEXT),
-            Tone::Log if message.contains("ERROR") || message.contains("FATAL") => ("  ", BAD),
-            Tone::Log if message.contains("WARN") => ("  ", GOLD),
-            Tone::Log => ("  ", FAINT),
+            Tone::Log => ("  ", log_color(&entry.text, FAINT)),
             Tone::Good => ("✓ ", GOOD),
             Tone::Bad => ("✗ ", BAD),
         };
-        let message = if *tone == Tone::Log { short_log(message) } else { message };
-        let mut wrapped = wrap(&message.replace('\t', "  "), inner.width.saturating_sub(2) as usize);
+        let message = if entry.tone == Tone::Log { short_log(&entry.text) } else { &entry.text };
+        let mut wrapped = wrap(&clean(message), inner.width.saturating_sub(2) as usize);
         for (index, line) in wrapped.iter_mut().enumerate() {
             *line = format!("{}{line}", if index == 0 { prefix } else { "  " });
         }
@@ -251,16 +366,16 @@ fn draw_activity(app: &App, buffer: &mut Buffer, area: Rect) {
         text(buffer, inner.x, inner.y + row as u16, inner.width, line, *color, false);
     }
 
-    if working {
+    if let Some(job) = job {
         let y = inner.bottom() - 1;
-        let label = match (app.download, app.progress) {
-            (Some((done, total)), _) => format!("{} / {} MB", done / 1_000_000, total / 1_000_000),
-            (None, Some(progress)) => format!("{:.0}%", progress * 100.0),
-            _ => String::new(),
+        let label = match job.progress {
+            _ if !job.detail.is_empty() => job.detail.clone(),
+            Some(progress) => format!("{:.0}%", progress * 100.0),
+            None => String::new(),
         };
-        let label_width = if label.is_empty() { 0 } else { 13 };
+        let label_width = if label.is_empty() { 0 } else { label.chars().count() as u16 + 2 };
         let width = inner.width.saturating_sub(label_width);
-        match app.progress {
+        match job.progress {
             Some(progress) => bar(buffer, inner.x, y, width, progress, XP, XP_EMPTY),
             None => {
                 // Unknown length: a glowing patch travels along the bar
@@ -275,120 +390,60 @@ fn draw_activity(app: &App, buffer: &mut Buffer, area: Rect) {
     }
 }
 
-fn draw_footer(app: &App, buffer: &mut Buffer, area: Rect) {
-    fill(buffer, area, PANEL_DARK);
-    let keys: &[(&str, &str)] = if app.confirm.is_some() {
-        &[("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "back")]
-    } else if app.picker.is_some() {
-        &[("Type", "search"), ("▲ ▼", "move"), ("Tab", "snapshots"), ("Enter", "choose"), ("Esc", "back")]
-    } else {
-        &[("▲ ▼", "move"), ("◀ ▶", "change"), ("Enter", "select"), ("S", "start/stop"), ("Q", "disconnect")]
-    };
-    let mut x = area.x + 1;
-    for (key, action) in keys {
-        x = text(buffer, x, area.y, area.right().saturating_sub(x), key, GRASS_LIGHT, true);
-        x = text(buffer, x + 1, area.y, area.right().saturating_sub(x + 1), action, MUTED, false) + 3;
+// ---- Console ----
+
+fn draw_console(app: &App, buffer: &mut Buffer, area: Rect) {
+    let [output, input] = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(area);
+    let inner = panel(buffer, output, "Console");
+    let inner = Rect::new(inner.x - 1, inner.y, inner.width + 2, inner.height);
+    let console = &app.console;
+    let rows = usize::from(inner.height);
+    if console.lines.is_empty() {
+        text(buffer, inner.x, inner.y, inner.width, "The server's output shows up here", FAINT, false);
+    }
+    // Scrolling stops once the oldest line is at the top
+    let scroll = console.scroll.min(console.lines.len().saturating_sub(rows));
+    let mut lines: Vec<(Color, String)> = vec![];
+    for line in console.lines.iter().rev().skip(scroll) {
+        let color = if line.starts_with("> ") { GRASS_LIGHT } else { log_color(line, MUTED) };
+        let wrapped = wrap(&clean(line), inner.width.into());
+        lines.extend(wrapped.into_iter().rev().map(|line| (color, line)));
+        if lines.len() >= rows {
+            break;
+        }
+    }
+    lines.truncate(rows);
+    for (row, (color, line)) in lines.iter().rev().enumerate() {
+        text(buffer, inner.x, inner.y + row as u16, inner.width, line, *color, false);
+    }
+    if scroll > 0 {
+        text_right(buffer, output.right() - 2, output.y, " End to see the newest ", SPLASH, true);
+    }
+
+    raised(buffer, input, PANEL_SURFACE);
+    let line = Rect::new(input.x + 2, input.y + 1, input.width - 4, 1);
+    fill(buffer, line, PANEL_DARK);
+    if app.snapshot.phase == Phase::Stopped {
+        text(buffer, line.x + 1, line.y, line.width - 2, "Start the server to type commands", FAINT, false);
+        return;
+    }
+    let room = usize::from(line.width).saturating_sub(5);
+    let hidden = console.input.chars().count().saturating_sub(room);
+    let shown: String = console.input.chars().skip(hidden).collect();
+    let x = text(buffer, line.x + 1, line.y, 2, "> ", GRASS_LIGHT, true);
+    let x = text(buffer, x, line.y, line.width - 3, &format!("{shown}█"), TEXT, false);
+    if console.input.is_empty() {
+        text(buffer, x + 1, line.y, 30, "Type a command", FAINT, false);
     }
 }
 
-/// Dims what's behind and draws a centered panel on top of it.
-fn popup(app: &mut App, buffer: &mut Buffer, area: Rect, width: u16, height: u16, title: &str) -> Rect {
-    app.targets.clear();
-    for position in buffer.area.positions() {
-        let cell = &mut buffer[position];
-        cell.fg = dimmed(cell.fg);
-        cell.bg = dimmed(cell.bg);
-        cell.modifier.remove(Modifier::BOLD);
+fn log_color(line: &str, normal: Color) -> Color {
+    let start: String = line.chars().take(60).collect();
+    match () {
+        _ if start.contains("ERROR") || start.contains("FATAL") || start.contains("SEVERE") => BAD,
+        _ if start.contains("WARN") => GOLD,
+        _ => normal,
     }
-    panel(buffer, area.centered(Constraint::Length(width), Constraint::Length(height)), title)
-}
-
-fn dimmed(color: Color) -> Color {
-    match color {
-        Color::Rgb(r, g, b) => Color::Rgb(r / 5 * 2, g / 5 * 2, b / 5 * 2),
-        other => other,
-    }
-}
-
-fn draw_picker(app: &mut App, buffer: &mut Buffer, area: Rect) {
-    let inner = popup(app, buffer, area, 46, area.height.min(20), "Choose a version");
-    let Some(picker) = &app.picker else { return };
-    let (selected, snapshots) = (picker.selected, picker.snapshots);
-
-    let search = Rect::new(inner.x, inner.y, inner.width, 1);
-    fill(buffer, search, PANEL_DARK);
-    if picker.search.is_empty() {
-        text(buffer, search.x + 1, search.y, search.width, "█", MUTED, false);
-        text(buffer, search.x + 3, search.y, search.width, "Search", FAINT, false);
-    } else {
-        text(buffer, search.x + 1, search.y, search.width - 2, &format!("{}█", picker.search), TEXT, false);
-    }
-    let filter = if snapshots { "All versions" } else { "Releases" };
-    text_right(buffer, search.right() - 1, search.y, filter, GRASS_LIGHT, false);
-
-    let list = Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2));
-    match &app.versions {
-        None => {
-            let message = format!("{} Asking Mojang", SPINNER[app.tick % SPINNER.len()]);
-            return text_centered(buffer, list, list.y + list.height / 2, &message, GOLD, false);
-        }
-        Some(Err(_)) => {
-            return text_centered(buffer, list, list.y + list.height / 2, "Couldn't reach Mojang", BAD, false);
-        }
-        _ => {}
-    }
-    let versions = app.picker_versions();
-    if versions.is_empty() {
-        return text_centered(buffer, list, list.y + list.height / 2, "No matching versions", MUTED, false);
-    }
-
-    let height = list.height as usize;
-    let first = selected.saturating_sub(height / 2).min(versions.len().saturating_sub(height));
-    let current = app.config.as_ref().map(|config| config.server.version.as_str());
-    let mut rows = vec![];
-    for (row, (index, version)) in versions.iter().enumerate().skip(first).take(height).enumerate() {
-        let line = Rect::new(list.x, list.y + row as u16, list.width - 1, 1);
-        let focused = index == selected;
-        if focused {
-            fill(buffer, line, GRASS_DARK);
-        }
-        let is_current = Some(version.version_id.as_str()) == current;
-        let color = if focused { TEXT } else if is_current { DIAMOND } else { MUTED };
-        text(buffer, line.x + 1, line.y, 28, &version.version_id, color, focused || is_current);
-        let note = match (is_current, version.version_type.as_str()) {
-            (true, _) => "selected",
-            (_, "release") => "",
-            (_, "old_beta") => "beta",
-            (_, "old_alpha") => "alpha",
-            (_, other) => other,
-        };
-        text_right(buffer, line.right() - 1, line.y, note, if focused { TEXT } else { FAINT }, false);
-        rows.push((line, Target::PickerRow(index)));
-    }
-    if versions.len() > height {
-        let thumb = selected * (height - 1) / (versions.len() - 1);
-        for row in 0..height {
-            let color = if row == thumb { STONE_LIGHT } else { PANEL_DARK };
-            text(buffer, list.right() - 1, list.y + row as u16, 1, "▐", color, false);
-        }
-    }
-    app.targets.extend(rows);
-}
-
-fn draw_confirm(app: &mut App, buffer: &mut Buffer, area: Rect) {
-    let Some(confirm) = &app.confirm else { return };
-    let (title, yes, yes_focused) = (confirm.title, confirm.yes, confirm.yes_focused);
-    let lines = wrap(&confirm.text, 44);
-    let inner = popup(app, buffer, area, 50, lines.len() as u16 + 7, title);
-    for (row, line) in lines.iter().enumerate() {
-        text_centered(buffer, inner, inner.y + 1 + row as u16, line, TEXT, false);
-    }
-    let buttons = Rect::new(inner.x, inner.bottom().saturating_sub(3), inner.width, 3);
-    let [no_area, yes_area] = Layout::horizontal([Constraint::Fill(1); 2]).spacing(2).areas(buttons);
-    button(buffer, no_area, "Cancel", STONE_SURFACE, !yes_focused);
-    button(buffer, yes_area, yes, RED_SURFACE, yes_focused);
-    app.targets.push((no_area, Target::Confirm(false)));
-    app.targets.push((yes_area, Target::Confirm(true)));
 }
 
 /// Drops the `[12:00:00] [Server thread/INFO]: ` part of routine log lines.
@@ -396,80 +451,582 @@ fn short_log(line: &str) -> &str {
     line.split_once("INFO]: ").or_else(|| line.split_once("[INFO] ")).map_or(line, |(_, message)| message)
 }
 
-fn wrap(message: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![];
-    for paragraph in message.lines() {
-        let mut line = String::new();
-        for word in paragraph.split(' ') {
-            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
-                lines.push(std::mem::take(&mut line));
+/// Leaves out terminal colors and Minecraft's own color codes.
+fn clean(line: &str) -> String {
+    let mut text = String::new();
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\x1b' if characters.next_if_eq(&'[').is_some() => {
+                while characters.next().is_some_and(|character| !character.is_ascii_alphabetic()) {}
             }
-            if !line.is_empty() {
-                line.push(' ');
+            '§' => {
+                characters.next();
             }
-            line.push_str(word);
-            while line.chars().count() > width.max(1) {
-                let rest = line.chars().skip(width.max(1)).collect();
-                lines.push(line.chars().take(width.max(1)).collect());
-                line = rest;
-            }
+            '\t' => text += "  ",
+            _ if character.is_control() => {}
+            _ => text.push(character),
         }
-        lines.push(line);
     }
-    lines
+    text
 }
 
-fn duration(duration: Duration) -> String {
-    let seconds = duration.as_secs();
+// ---- Players ----
+
+fn draw_players(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
+    let [top, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).spacing(gap).areas(area);
+    let [whitelist, add] = Layout::horizontal([Constraint::Fill(1); 2]).spacing(1).areas(top);
+    let (label, surface) = match app.snapshot.whitelist {
+        Some(true) => ("Whitelist: On", GREEN_SURFACE),
+        Some(false) => ("Whitelist: Off", STONE_SURFACE),
+        None => ("Turn on whitelist", STONE_SURFACE),
+    };
+    item_button(app, buffer, whitelist, label, surface, Act::Whitelist);
+    item_button(app, buffer, add, "Add Player", STONE_SURFACE, Act::AddPlayer);
+
+    let online = app.snapshot.player_list.iter().filter(|player| player.online).count();
+    let inner = panel(buffer, list, &format!("Players, {online} online"));
+    let rows = row_area(inner);
+    if app.snapshot.player_list.is_empty() {
+        let hint = "Nobody has joined yet. Add players to let them in while the whitelist is on.";
+        for (row, line) in wrap(hint, inner.width.into()).iter().enumerate() {
+            text(buffer, inner.x, inner.y + row as u16, inner.width, line, FAINT, false);
+        }
+        return;
+    }
+    let columns = |line: Rect| [line.right() - 32, line.right() - 21, line.right() - 11];
+    let title = Rect::new(rows.x, rows.y, rows.width, 1);
+    for (x, label) in columns(title).into_iter().zip(["Whitelist", "Operator", "Banned"]) {
+        text(buffer, x, title.y, 10, label, FAINT, false);
+    }
+    let rows = Rect::new(rows.x, rows.y + 1, rows.width, rows.height.saturating_sub(1));
+    let lines: Vec<Line> =
+        app.snapshot.player_list.iter().map(|player| Line::Item(Act::Player(player.name.clone()))).collect();
+    draw_list(app, buffer, rows, &lines, |app, buffer, line, act, focused| {
+        let Act::Player(name) = act else { return };
+        let Some(player) = app.snapshot.player_list.iter().find(|player| player.name == *name).cloned() else { return };
+        let (dot, color) = if player.online { ("●", GOOD) } else { ("○", FAINT) };
+        text(buffer, line.x + 2, line.y, 1, dot, color, false);
+        let color = if player.banned { BAD } else if player.online || focused { TEXT } else { MUTED };
+        let room = columns(line)[0].saturating_sub(line.x + 5);
+        text(buffer, line.x + 4, line.y, room, name, color, focused || player.online);
+        let switches = [
+            (List::Whitelist, player.whitelisted),
+            (List::Operators, player.operator),
+            (List::Bans, player.banned),
+        ];
+        for (x, (list, on)) in columns(line).into_iter().zip(switches) {
+            toggle(buffer, x, line.y, on);
+            app.targets.push((Rect::new(x, line.y, 8, 1), Target::Act(Act::TogglePlayer(name.clone(), list))));
+        }
+    });
+}
+
+// ---- Worlds ----
+
+fn draw_worlds(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
+    let downloads = !app.snapshot.downloads.is_empty();
+    let [top, list, ready] =
+        Layout::vertical([Constraint::Length(3), Constraint::Min(0), Constraint::Length(if downloads { 4 } else { 0 })])
+            .spacing(gap)
+            .areas(area);
+    let [create, upload] = Layout::horizontal([Constraint::Fill(1); 2]).spacing(1).areas(top);
+    item_button(app, buffer, create, "Create World", GREEN_SURFACE, Act::NewWorld);
+    item_button(app, buffer, upload, "Upload World", STONE_SURFACE, Act::UploadWorld);
+
+    let inner = panel(buffer, list, "Worlds");
+    if app.snapshot.restart_needed {
+        text_right(buffer, list.right() - 2, list.y, " Restart to apply ", SPLASH, true);
+    }
+    let lines: Vec<Line> = app.snapshot.worlds.iter().map(|world| Line::Item(Act::World(world.name.clone()))).collect();
+    draw_list(app, buffer, row_area(inner), &lines, |app, buffer, line, act, focused| {
+        let Act::World(name) = act else { return };
+        let Some(world) = app.snapshot.worlds.iter().find(|world| world.name == *name) else { return };
+        let (dot, color) = if world.active { ("■", GRASS_LIGHT) } else { ("□", FAINT) };
+        text(buffer, line.x + 2, line.y, 1, dot, color, false);
+        let color = if world.active || focused { TEXT } else { MUTED };
+        let mut details = vec![];
+        match world.state {
+            WorldState::Ready => details.extend(world.version.clone()),
+            WorldState::New => details.push("new, made on next start".into()),
+            WorldState::OnlyBackups => details.push("deleted".into()),
+        }
+        if world.hardcore {
+            details.push("hardcore".into());
+        }
+        if world.backups > 0 {
+            details.push(format!("{} backup{}", world.backups, if world.backups == 1 { "" } else { "s" }));
+        }
+        if world.active {
+            details.push("active".into());
+        }
+        let details = details.join(" · ");
+        let room = line.width.saturating_sub(details.chars().count() as u16 + 8);
+        text(buffer, line.x + 4, line.y, room, name, color, world.active || focused);
+        text_right(buffer, line.right() - 2, line.y, &details, if world.active { GOOD } else { FAINT }, false);
+    });
+    draw_downloads(app, buffer, ready);
+}
+
+/// Where to get what was prepared, and how long it stays.
+fn draw_downloads(app: &App, buffer: &mut Buffer, area: Rect) {
+    if area.height < 3 {
+        return;
+    }
+    let inner = panel(buffer, area, "Ready to download");
+    let left = app.snapshot.downloads_cleared_in.map(|seconds| format!(" removed in {}:{:02} ", seconds / 60, seconds % 60));
+    text_right(buffer, area.right() - 2, area.y, &left.unwrap_or_default(), GOLD, false);
+    let files: Vec<String> =
+        app.snapshot.downloads.iter().map(|(name, size)| format!("{} ({})", printable(name), size_text(*size))).collect();
+    text(buffer, inner.x, inner.y, inner.width, &files.join(", "), TEXT, false);
+    let address = format!("{}/download", sftp_address(app));
+    text(buffer, inner.x, inner.y + 1, inner.width, &address, DIAMOND, false);
+}
+
+// ---- Backups ----
+
+fn draw_backups(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
+    let downloads = !app.snapshot.downloads.is_empty();
+    let [top, options, list, ready] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(5),
+        Constraint::Min(0),
+        Constraint::Length(if downloads { 4 } else { 0 }),
+    ])
+    .spacing(gap)
+    .areas(area);
+    item_button(app, buffer, top, "Back Up Now", GREEN_SURFACE, Act::BackUp);
+
+    let inner = panel(buffer, options, "Automatic backups");
+    let rows = row_area(inner);
+    let lines = [Line::Item(Act::BackupTimer), Line::Item(Act::BackupKeep)];
+    let (every, keep) = app.snapshot.config.as_ref().map_or((0, 2), |config| (config.backups.every, config.backups.keep));
+    // These rows aren't the scrolling list, so they keep their own position
+    let scroll = app.scroll[app.tab as usize];
+    draw_list(app, buffer, Rect::new(rows.x, rows.y, rows.width, 2), &lines, |app, buffer, line, act, focused| {
+        let (label, value) = match act {
+            Act::BackupTimer => {
+                let label = TIMERS.iter().find(|(minutes, _)| *minutes == every).map(|(_, label)| label.to_string());
+                ("Timer", label.unwrap_or_else(|| format!("Every {every} minutes")))
+            }
+            _ => ("Keep", format!("{keep} per world")),
+        };
+        text(buffer, line.x + 2, line.y, 10, label, if focused { TEXT } else { MUTED }, focused);
+        chooser(buffer, line.x + 14, line.y, &value, focused);
+        if let (Act::BackupTimer, Some(left)) = (act, app.snapshot.next_backup) {
+            text_right(buffer, line.right() - 2, line.y, &format!("next in {}", duration(left)), FAINT, false);
+        }
+    });
+    app.scroll[app.tab as usize] = scroll;
+    let covers = match every {
+        0 => format!("Tip: with a backup every day, {keep} of them cover about {}", period(1440 * keep as u64)),
+        _ => format!("{keep} backup{} about {}", if keep == 1 { " covers" } else { "s cover" }, period(every * keep as u64)),
+    };
+    text(buffer, inner.x, rows.y + 2, inner.width, &covers, FAINT, false);
+
+    let inner = panel(buffer, list, &format!("Backups of {}", app.snapshot.active_world));
+    if app.snapshot.backups.is_empty() {
+        text(buffer, inner.x, inner.y, inner.width, "This world has no backups yet", FAINT, false);
+    }
+    let lines: Vec<Line> = app.snapshot.backups.iter().map(|backup| Line::Item(Act::Backup(backup.file.clone()))).collect();
+    draw_list(app, buffer, row_area(inner), &lines, |app, buffer, line, act, focused| {
+        let Act::Backup(file) = act else { return };
+        let Some(backup) = app.snapshot.backups.iter().find(|backup| backup.file == *file) else { return };
+        let color = if focused { TEXT } else { MUTED };
+        text(buffer, line.x + 2, line.y, 28, &backup.time, color, focused);
+        let details = match &backup.reason {
+            Some(reason) => format!("{reason} · {}", size_text(backup.size)),
+            None => size_text(backup.size),
+        };
+        text_right(buffer, line.right() - 2, line.y, &details, FAINT, false);
+    });
+    draw_downloads(app, buffer, ready);
+}
+
+// ---- Plugins and mods ----
+
+fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
+    let jar_type = tabs::jar_type(app);
+    let Some(folder) = addons::folder(jar_type) else {
+        let inner = panel(buffer, area, "Plugins and mods");
+        let hint = "Vanilla can't use plugins or mods. Switch the jar type in the Server tab to Paper for plugins, or to Fabric for mods.";
+        for (row, line) in wrap(hint, inner.width.into()).iter().enumerate() {
+            text(buffer, inner.x, inner.y + row as u16, inner.width, line, MUTED, false);
+        }
+        return;
+    };
+    let [top, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).spacing(gap).areas(area);
+    let (title, button) = if jar_type == JarType::Fabric { ("Mods", "Upload Mod") } else { ("Plugins", "Upload Plugin") };
+    item_button(app, buffer, top, button, GREEN_SURFACE, Act::UploadAddon);
+    let inner = panel(buffer, list, title);
+    if app.snapshot.restart_needed {
+        text_right(buffer, list.right() - 2, list.y, " Restart to apply ", SPLASH, true);
+    }
+    if app.snapshot.addons.is_empty() {
+        text(buffer, inner.x, inner.y, inner.width, &format!("No {folder} yet"), FAINT, false);
+    }
+    let lines: Vec<Line> = app.snapshot.addons.iter().map(|addon| Line::Item(Act::Addon(addon.file.clone()))).collect();
+    draw_list(app, buffer, row_area(inner), &lines, |app, buffer, line, act, focused| {
+        let Act::Addon(file) = act else { return };
+        let Some(addon) = app.snapshot.addons.iter().find(|addon| addon.file == *file) else { return };
+        let end = text(buffer, line.x + 2, line.y, 30, &printable(&addon.name), if focused { TEXT } else { MUTED }, focused);
+        text(buffer, end + 1, line.y, 16, &printable(&addon.version), DIAMOND, false);
+        let hint = if focused { "Enter to delete".into() } else { size_text(addon.size) };
+        text_right(buffer, line.right() - 2, line.y, &hint, FAINT, false);
+    });
+}
+
+// ---- Settings ----
+
+fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
+    let inner = panel(buffer, area, "Settings");
+    if app.snapshot.restart_needed {
+        text_right(buffer, area.right() - 2, area.y, " Restart to apply ", SPLASH, true);
+    }
+    let (common, advanced) = tabs::settings(app);
+    let item = |(key, _): &(String, String)| Line::Item(Act::Property(key.clone()));
+    let mut lines = vec![Line::Heading("Common".into())];
+    lines.extend(common.into_iter().map(item));
+    if !advanced.is_empty() {
+        lines.extend([Line::Gap, Line::Item(Act::Advanced)]);
+        if app.advanced_open {
+            lines.extend(advanced.into_iter().map(item));
+        }
+    }
+    draw_list(app, buffer, row_area(inner), &lines, |app, buffer, line, act, focused| {
+        let key = match act {
+            Act::Property(key) => key,
+            _ => {
+                let arrow = if app.advanced_open { "▼" } else { "▶" };
+                text(buffer, line.x + 2, line.y, 40, &format!("Advanced {arrow}"), GOLD, true);
+                return;
+            }
+        };
+        let Some((_, value)) = app.snapshot.properties.iter().find(|(name, _)| name == key) else { return };
+        let common = COMMON.iter().find(|(name, ..)| name == key);
+        let label = common.map_or(key.as_str(), |(_, label, _)| label);
+        let x = line.x + if common.is_some() { 25 } else { 33 }.min(line.width / 2);
+        text(buffer, line.x + 2, line.y, x - line.x - 4, label, if focused { TEXT } else { MUTED }, focused);
+        let room = line.right().saturating_sub(x + 2);
+        match control(key, value) {
+            Control::Switch(on) => toggle(buffer, x, line.y, on),
+            Control::Choice(choices, index) => chooser(buffer, x, line.y, choices[index], focused),
+            Control::Number(number) => chooser(buffer, x, line.y, &number.to_string(), focused),
+            Control::Text if value.is_empty() => {
+                text(buffer, x, line.y, room, "empty", FAINT, false);
+            }
+            Control::Text => {
+                text(buffer, x, line.y, room, &clean(value), TEXT, focused);
+            }
+        }
+        if let Some((_, _, hint)) = common.filter(|_| focused && !matches!(control(key, value), Control::Text)) {
+            text_right(buffer, line.right() - 2, line.y, hint, FAINT, false);
+        }
+    });
+}
+
+// ---- Diagnostics ----
+
+fn draw_diagnostics(app: &App, buffer: &mut Buffer, area: Rect, gap: u16) {
+    let stats = &app.snapshot.stats;
+    let core_columns: u16 = if area.width >= 90 { 4 } else { 2 };
+    let core_rows = (stats.cores.len() as u16).div_ceil(core_columns).clamp(1, 4);
+    let [graphs, cores, storage, machine] = Layout::vertical([
+        Constraint::Min(5),
+        Constraint::Length(core_rows + 2),
+        Constraint::Length(4),
+        Constraint::Length(if area.height >= 26 { 6 } else { 4 }),
+    ])
+    .spacing(if area.height >= 32 { gap } else { 0 })
+    .areas(area);
+
+    let [cpu, memory] = Layout::horizontal([Constraint::Fill(1); 2]).spacing(1).areas(graphs);
+    let percent: Vec<f64> = stats.cpu.iter().map(|value| f64::from(*value) / 100.0).collect();
+    let now = stats.cpu.back().copied().unwrap_or(0.0);
+    draw_graph(buffer, cpu, &format!("CPU  {now:.0}%"), &percent, &[], "100%");
+    let share = |values: &VecDeque<u64>| -> Vec<f64> {
+        values.iter().map(|value| *value as f64 / stats.memory_total.max(1) as f64).collect()
+    };
+    let used = stats.memory.back().copied().unwrap_or(0);
+    let title = format!("RAM  {} / {}", gibibytes(used), gibibytes(stats.memory_total));
+    draw_graph(buffer, memory, &title, &share(&stats.memory), &share(&stats.server_memory), &gibibytes(stats.memory_total));
+    if app.snapshot.phase != Phase::Stopped {
+        text_right(buffer, memory.right() - 10, memory.bottom() - 1, " ■ Minecraft ", DIAMOND, false);
+    }
+
+    let inner = panel(buffer, cores, "Cores");
+    let width = inner.width / core_columns;
+    let shown = usize::from(core_columns * core_rows);
+    // With more cores than there's room for, the busiest ones matter most
+    let mut order: Vec<usize> = (0..stats.cores.len()).collect();
+    if order.len() > shown {
+        order.sort_by(|a, b| stats.cores[*b].total_cmp(&stats.cores[*a]));
+        order.truncate(shown);
+        order.sort();
+    }
+    for (position, core) in order.into_iter().enumerate() {
+        let (column, row) = (position as u16 % core_columns, position as u16 / core_columns);
+        let (x, y) = (inner.x + column * width, inner.y + row);
+        let usage = f64::from(stats.cores[core]) / 100.0;
+        text(buffer, x, y, 3, &format!("{:>2}", core + 1), MUTED, false);
+        bar(buffer, x + 3, y, width.saturating_sub(10), usage, heat(usage), PANEL_LIGHT);
+        text(buffer, x + width.saturating_sub(6), y, 5, &format!("{:>3.0}%", usage * 100.0), TEXT, false);
+    }
+
+    let inner = panel(buffer, storage, "Storage");
+    let used = stats.disk_total.saturating_sub(stats.disk_free);
+    let ratio = used as f64 / stats.disk_total.max(1) as f64;
+    let label = format!("{} free of {}", size_text(stats.disk_free), size_text(stats.disk_total));
+    let bar_width = inner.width.saturating_sub(label.chars().count() as u16 + 2);
+    bar(buffer, inner.x, inner.y, bar_width, ratio, heat(ratio), PANEL_LIGHT);
+    text_right(buffer, inner.right(), inner.y, &label, TEXT, false);
+    let mine = stats.worlds_size + stats.backups_size;
+    let parts = format!(
+        "Worlds {}   Backups {}   Other {}",
+        size_text(stats.worlds_size),
+        size_text(stats.backups_size),
+        size_text(used.saturating_sub(mine))
+    );
+    text(buffer, inner.x, inner.y + 1, inner.width, &parts, MUTED, false);
+
+    let inner = panel(buffer, machine, "Machine");
+    let speed = match (stats.ticks_per_second, app.snapshot.phase) {
+        (Some(ticks), Phase::Running) => (format!("{ticks:.1} / 20 ticks"), heat(f64::from(20.0 - ticks) / 8.0)),
+        (_, Phase::Running) => ("not measured".into(), FAINT),
+        _ => ("-".into(), FAINT),
+    };
+    let temperature = match stats.temperature {
+        Some(degrees) => (format!("{degrees:.0}°C"), heat((f64::from(degrees) - 45.0) / 40.0)),
+        None => ("unknown".into(), FAINT),
+    };
+    let network = format!("↓ {}/s  ↑ {}/s", size_text(stats.download as u64), size_text(stats.upload as u64));
+    let server = stats.server_memory.back().copied().unwrap_or(0);
+    let facts = [
+        ("Game speed", speed),
+        ("Temperature", temperature),
+        ("Network", (network, TEXT)),
+        ("Minecraft", (format!("{} of {} RAM", gibibytes(server), gibibytes(app.snapshot.memory_limit)), TEXT)),
+        ("Processor", (stats.processor.replace("(R)", "").replace("(TM)", ""), TEXT)),
+        ("Up for", (duration(stats.machine_uptime), TEXT)),
+        ("System", (stats.system.clone(), TEXT)),
+    ];
+    let half = inner.width * 3 / 5;
+    for (index, (label, (value, color))) in facts.iter().enumerate().take(usize::from(inner.height) * 2) {
+        let (x, y) = (inner.x + index as u16 % 2 * half, inner.y + index as u16 / 2);
+        text(buffer, x, y, 12, label, MUTED, false);
+        text(buffer, x + 12, y, if index % 2 == 0 { half - 13 } else { inner.width - half - 12 }, value, *color, false);
+    }
+}
+
+fn draw_graph(buffer: &mut Buffer, area: Rect, title: &str, values: &[f64], share: &[f64], top: &str) {
+    let inner = panel(buffer, area, title);
+    let axis = top.chars().count() as u16;
+    text(buffer, inner.x - 1, inner.y, axis, top, FAINT, false);
+    text_right(buffer, inner.x - 1 + axis, inner.bottom() - 1, "0", FAINT, false);
+    let plot = Rect::new(inner.x + axis, inner.y, (inner.width + 1).saturating_sub(axis), inner.height);
+    for y in plot.top()..plot.bottom() {
+        text(buffer, plot.x - 1, y, 1, "│", PANEL_LIGHT, false);
+    }
+    graph(buffer, plot, values, share, heat);
+    text_right(buffer, area.right() - 2, area.bottom() - 1, " 5 min ", FAINT, false);
+}
+
+fn gibibytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+fn period(minutes: u64) -> String {
+    let (count, unit) = match minutes {
+        0..60 => (minutes, "minute"),
+        60..2880 if minutes != 1440 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+fn duration(seconds: u64) -> String {
     match (seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60) {
         (0, 0, 0) => format!("{seconds}s"),
         (0, 0, minutes) => format!("{minutes}m"),
+        (0, hours, 0) => format!("{hours}h"),
         (0, hours, minutes) => format!("{hours}h {minutes}m"),
+        (days, 0, _) => format!("{days}d"),
         (days, hours, _) => format!("{days}d {hours}h"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+
+    use super::*;
+    use crate::protocol::{Activity, Job, Review, Snapshot, Upload, UploadKind};
+    use crate::provisioner::Version;
+    use crate::server::players::Player;
+    use crate::tui::app::Message;
+
+    fn snapshot() -> Snapshot {
+        let mut stats = crate::stats::Stats { memory_total: 8 << 30, cores: vec![50.0; 16], ..Default::default() };
+        stats.cpu.extend([10.0, 90.0]);
+        stats.memory.extend([1 << 30, 7 << 30]);
+        Snapshot {
+            phase: Phase::Running,
+            config: Some(toml::from_str("[server]\nversion = \"1.21.11\"\njar_type = \"paper\"").unwrap()),
+            released: "2025-12-09".into(),
+            side_job: Some(Job { title: "Backing up".into(), progress: Some(0.5), detail: "x".into() }),
+            activity: vec![Activity { number: 1, tone: Tone::Bad, text: "a long error ".repeat(20) }],
+            player_list: vec![Player { name: "Notch".into(), online: true, ..Default::default() }],
+            worlds: (0..30)
+                .map(|index| crate::worlds::World {
+                    name: format!("world {index}"),
+                    active: index == 0,
+                    state: WorldState::Ready,
+                    version: Some("1.21.11".into()),
+                    hardcore: true,
+                    backups: 2,
+                })
+                .collect(),
+            backups: vec![crate::worlds::backups::Backup { file: "a.zip".into(), time: "now".into(), size: 5, reason: None }],
+            downloads: vec![("world.zip".into(), 5)],
+            uploads: vec![Upload { name: "a\u{1b}[31m.zip".into(), size: 1, complete: true }],
+            properties: [("motd", "§aHi"), ("difficulty", "3"), ("pvp", "true"), ("max-players", "20"), ("rate-limit", "0")]
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .into(),
+            stats,
+            ..Default::default()
+        }
+    }
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.on_message(Message::Snapshot(Box::new(snapshot())));
+        app.on_message(Message::Versions(
+            JarType::Paper,
+            Ok(["26.4.1", "1.21.11", "1.12.2"]
+                .map(|id| Version { id: id.into(), released: String::new(), preview: id == "26.4.1", note: "beta".into() })
+                .into()),
+        ));
+        app
+    }
+
+    fn render(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(app, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height).map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect::<String>() + "\n").collect()
+    }
+
+    fn press(app: &mut App, keys: &[KeyCode]) {
+        keys.iter().for_each(|key| app.on_key(KeyEvent::from(*key)));
+    }
 
     #[test]
-    fn draws_at_any_size() {
-        for (width, height) in [(1, 1), (10, 3), (64, 20), (80, 24), (200, 60)] {
-            for popup in 0..3 {
-                let mut app = App::new();
-                app.versions = Some(Ok(vec![]));
-                app.say(Tone::Bad, "a long error ".repeat(20));
-                match popup {
-                    1 => app.picker = Some(Default::default()),
-                    2 => {
-                        app.confirm = Some(super::super::app::Confirm {
-                            title: "Title",
-                            text: "Some text".into(),
-                            yes: "Yes",
-                            yes_focused: false,
-                            action: super::super::app::Action::Quit,
-                        });
+    fn draws_everything_at_any_size() {
+        for (width, height) in [(1, 1), (10, 3), (64, 20), (80, 24), (110, 42), (250, 80)] {
+            render(&mut App::new(), width, height);
+            let mut app = app();
+            app.advanced_open = true;
+            for tab in Tab::ALL {
+                app.tab = tab;
+                render(&mut app, width, height);
+                // Whatever every item opens has to fit too
+                for index in 0..tabs::items(&app).len() {
+                    app.focus[tab as usize] = index;
+                    press(&mut app, &[KeyCode::Enter]);
+                    while !app.popups.is_empty() {
+                        render(&mut app, width, height);
+                        press(&mut app, &[KeyCode::Esc]);
                     }
-                    _ => {}
                 }
-                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-                terminal.draw(|frame| draw(&mut app, frame)).unwrap();
             }
         }
     }
 
     #[test]
-    fn wraps_long_words_and_lines() {
-        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
-        assert_eq!(wrap("abcdefgh", 3), ["abc", "def", "gh"]);
+    fn small_windows_show_every_tab() {
+        let mut app = app();
+        for tab in Tab::ALL {
+            app.tab = tab;
+            let screen = render(&mut app, 64, 20);
+            assert!(screen.contains("Diagnostics") && screen.contains(tab.label(JarType::Paper)), "{screen}");
+        }
+        app.tab = Tab::Settings;
+        assert!(render(&mut app, 80, 24).contains("hard"), "numbers from old versions get names");
+    }
+
+    #[test]
+    fn long_lists_scroll_with_the_focus() {
+        let mut app = app();
+        app.tab = Tab::Worlds;
+        press(&mut app, &[KeyCode::End]);
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("world 29") && !screen.contains("world 0 "), "{screen}");
+        press(&mut app, &[KeyCode::Down]);
+        assert_eq!(app.focused(), Some(Act::NewWorld));
+    }
+
+    #[test]
+    fn the_picker_hides_previews_until_asked() {
+        let mut app = app();
+        press(&mut app, &[KeyCode::End, KeyCode::Enter]);
+        let screen = render(&mut app, 100, 40);
+        assert!(screen.contains("1.12.2") && !screen.contains("26.4.1"), "{screen}");
+        press(&mut app, &[KeyCode::Tab]);
+        assert!(render(&mut app, 100, 40).contains("26.4.1"));
+        press(&mut app, &[KeyCode::Char('1'), KeyCode::Char('2'), KeyCode::Enter]);
+        assert_eq!(app.snapshot.config.unwrap().server.version, "1.12.2");
+    }
+
+    #[test]
+    fn risky_starts_and_busy_servers_ask_first() {
+        let mut app = app();
+        app.snapshot.phase = Phase::Stopped;
+        app.snapshot.risk = Some("It can break.".into());
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(render(&mut app, 80, 24).contains("It can break."));
+        assert_eq!(app.working, 0);
+        press(&mut app, &[KeyCode::Enter]); // "Cancel" is focused
+        assert!(app.popups.is_empty() && app.working == 0);
+        app.snapshot.risk = None;
+        press(&mut app, &[KeyCode::Enter]);
+        assert_eq!(app.working, 1);
+    }
+
+    #[test]
+    fn uploads_are_reviewed_before_importing() {
+        let mut app = app();
+        app.tab = Tab::Worlds;
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        assert!(render(&mut app, 80, 30).contains("a?[31m.zip"));
+        press(&mut app, &[KeyCode::Enter]);
+        let name = app.snapshot.uploads[0].name.clone();
+        let check = crate::protocol::Command::CheckUpload { kind: UploadKind::World, name: name.clone() };
+        app.on_message(Message::Done(check, Ok(())));
+        let mut next = snapshot();
+        next.review = Some(Review {
+            kind: UploadKind::World,
+            upload: name,
+            name: "Castle".into(),
+            notes: vec!["Last used with Minecraft 1.21".into()],
+            error: None,
+        });
+        app.on_message(Message::Snapshot(Box::new(next)));
+        let screen = render(&mut app, 80, 30);
+        assert!(screen.contains("Castle") && screen.contains("Import"), "{screen}");
+        press(&mut app, &[KeyCode::Esc]);
+        assert!(render(&mut app, 80, 30).contains("Keep the file"));
+    }
+
+    #[test]
+    fn colors_and_controls_are_left_out() {
+        assert_eq!(clean("\x1b[31;1mred\x1b[0m §agreen\tx\u{7}"), "red green  x");
     }
 
     #[test]
     fn formats_durations() {
-        let format = |seconds| duration(Duration::from_secs(seconds));
-        assert_eq!([format(5), format(65), format(3700), format(90000)], ["5s", "1m", "1h 1m", "1d 1h"]);
+        assert_eq!([5, 65, 3700, 90000, 172800].map(duration), ["5s", "1m", "1h 1m", "1d 1h", "2d"]);
+        assert_eq!([30, 60, 720, 1440, 2880].map(period), ["30 minutes", "1 hour", "12 hours", "1 day", "2 days"]);
     }
 }

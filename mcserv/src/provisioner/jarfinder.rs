@@ -1,6 +1,7 @@
 use serde_json::Value;
 use anyhow::Result;
-use reqwest;
+
+use super::http;
 
 const JAR_MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
@@ -18,9 +19,7 @@ const OLDEST_SERVER: &str = "2012-03-29";
 
 /// Lists every version that has a server jar, newest first.
 pub fn get_jar_versions() -> Result<Vec<JarVersion>> {
-    let json: Value = reqwest::blocking::get(JAR_MANIFEST_URL)?
-        .error_for_status()?
-        .json()?;
+    let json: Value = http::get_json(JAR_MANIFEST_URL)?;
     let versions = &json["versions"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("missing or non-array versions field"))?;
@@ -63,15 +62,23 @@ pub fn get_jar_versions() -> Result<Vec<JarVersion>> {
 #[derive(Debug)]
 pub struct JarDownload {
     pub url: String,
-    pub sha1: String,
+    pub checksum: Checksum,
+    /// Zero when it isn't known beforehand.
     pub size: u64,
     pub java_version: u32,
+    /// Which build of the version this is, empty for vanilla.
+    pub build: String,
+}
+
+#[derive(Debug)]
+pub enum Checksum {
+    Sha1(String),
+    Sha256(String),
+    None,
 }
 
 pub fn get_jar_download_from_jar_info_url(jar_info_url: &str) -> Result<JarDownload> {
-    let version_info_json: Value = reqwest::blocking::get(jar_info_url)?
-        .error_for_status()?
-        .json()?;
+    let version_info_json: Value = http::get_json(jar_info_url)?;
     let server = version_info_json["downloads"]["server"]
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("Mojang doesn't provide a server jar for this version"))?;
@@ -88,5 +95,5 @@ pub fn get_jar_download_from_jar_info_url(jar_info_url: &str) -> Result<JarDownl
         .ok_or_else(|| anyhow::anyhow!("missing or non-number size field: {server:#?}"))?;
     // The oldest versions don't list a Java version, they all run on Java 8
     let java_version = version_info_json["javaVersion"]["majorVersion"].as_u64().unwrap_or(8) as u32;
-    Ok(JarDownload { url, sha1, size, java_version })
+    Ok(JarDownload { url, checksum: Checksum::Sha1(sha1), size, java_version, build: String::new() })
 }

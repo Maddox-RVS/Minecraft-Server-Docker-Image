@@ -6,6 +6,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const TIMEOUT: Duration = Duration::from_secs(1);
@@ -15,7 +16,7 @@ const NEW_PROTOCOL: &str = "2013-10-25";
 const LONG_REQUEST: &str = "2013-04-01";
 const MAX_RESPONSE: usize = 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Players {
     pub online: u64,
     pub max: u64,
