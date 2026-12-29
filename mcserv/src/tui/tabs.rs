@@ -123,6 +123,7 @@ pub fn control(key: &str, value: &str) -> Control {
         return Control::Choice(choices, choices.iter().position(|choice| *choice == name).unwrap_or(0));
     }
     match value {
+        _ if properties::is_text(key) => Control::Text,
         "true" => Control::Switch(true),
         "false" => Control::Switch(false),
         _ => value.parse().map_or(Control::Text, Control::Number),

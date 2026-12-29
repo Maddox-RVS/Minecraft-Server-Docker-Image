@@ -125,8 +125,11 @@ impl App {
                             interest.lock().unwrap_or_else(PoisonError::into_inner).log_next = next;
                             Message::Log { lines, next: since }
                         }
-                        Ok(_) => Message::Lost("unexpected reply".into()),
-                        Err(error) => Message::Lost(format!("{error:#}")),
+                        reply => {
+                            // The service numbers its lines from zero again after a restart
+                            interest.lock().unwrap_or_else(PoisonError::into_inner).log_next = 0;
+                            Message::Lost(reply.map_or_else(|error| format!("{error:#}"), |_| "unexpected reply".into()))
+                        }
                     }
                 });
                 for message in messages {
@@ -175,10 +178,20 @@ impl App {
     pub fn on_message(&mut self, message: Message) {
         match message {
             Message::Snapshot(snapshot) => {
-                self.snapshot = *snapshot;
+                let focused = self.focused();
+                let shown = std::mem::replace(&mut self.snapshot, *snapshot);
+                if self.working > 0 && shown.config.is_some() {
+                    // Already shows what's still being sent, which this may not have yet
+                    self.snapshot.config = shown.config;
+                    self.snapshot.properties = shown.properties;
+                }
                 self.loaded = true;
                 self.lost = None;
                 self.notice_news();
+                // What's focused can move when something above it appears or goes away
+                if let Some(index) = focused.and_then(|act| tabs::items(self).iter().position(|item| *item == act)) {
+                    self.focus[self.tab as usize] = index;
+                }
                 self.clamp_focus();
                 popup_step(self, |popup, app| popup.on_update(app));
             }
@@ -197,8 +210,6 @@ impl App {
             }
             Message::Lost(error) => {
                 self.lost = Some(error);
-                // The service numbers its lines from zero again after a restart
-                self.interest.lock().unwrap_or_else(PoisonError::into_inner).log_next = 0;
             }
             Message::Versions(jar_type, versions) => {
                 self.versions = Some((jar_type, versions));
@@ -240,6 +251,7 @@ impl App {
             || self.snapshot.main_job.is_some()
             || self.snapshot.side_job.is_some()
             || !self.loaded
+            || self.working > 0
             || !self.popups.is_empty()
     }
 

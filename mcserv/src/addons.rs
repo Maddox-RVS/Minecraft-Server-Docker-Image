@@ -1,8 +1,11 @@
 //! Paper plugins and Fabric mods, which are jar files in a folder of their own.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -45,8 +48,9 @@ pub fn list(jar_type: JarType) -> Vec<Addon> {
         .filter(|entry| entry.path().is_file())
         .filter_map(|entry| {
             let file = entry.file_name().into_string().ok().filter(|name| is_jar(name))?;
-            let size = entry.metadata().ok()?.len();
-            let (_, name, version) = describe(&entry.path())
+            let metadata = entry.metadata().ok()?;
+            let size = metadata.len();
+            let (_, name, version) = remembered(&entry.path(), (size, metadata.modified().ok()))
                 .unwrap_or_else(|_| (jar_type, file[..file.len() - 4].to_string(), String::new()));
             Some(Addon { file, name, version, size })
         })
@@ -59,8 +63,25 @@ fn is_jar(name: &str) -> bool {
     !name.starts_with('.') && name.len() > 4 && name.to_lowercase().ends_with(".jar")
 }
 
+type Description = (JarType, String, String);
+
+/// Like `describe`, but only opens a jar again once it changed, as the list is made every second.
+fn remembered(path: &Path, state: (u64, Option<SystemTime>)) -> Result<Description, ()> {
+    type Known = HashMap<PathBuf, ((u64, Option<SystemTime>), Result<Description, ()>)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    match known.get(path) {
+        Some((seen, description)) if *seen == state => description.clone(),
+        _ => {
+            let description = describe(path).map_err(|_| ());
+            known.insert(path.into(), (state, description.clone()));
+            description
+        }
+    }
+}
+
 /// Reads what a jar is made for, its name and its version.
-fn describe(path: &Path) -> Result<(JarType, String, String)> {
+fn describe(path: &Path) -> Result<Description> {
     let mut jar = ZipArchive::new(BufReader::new(File::open(path)?)).context("the file is damaged or incomplete")?;
     let mut text = |name: &str| {
         let mut text = String::new();

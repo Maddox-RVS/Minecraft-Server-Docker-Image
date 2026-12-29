@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 
@@ -19,6 +20,16 @@ pub fn choices(key: &str) -> Option<&'static [&'static str]> {
         "gamemode" => Some(&GAMEMODES),
         _ => None,
     }
+}
+
+/// Options that hold text, even when that text happens to be a number or "true".
+pub fn is_text(key: &str) -> bool {
+    const TEXT: [&str; 12] = [
+        "motd", "server-name", "texture-pack", "resource-pack", "resource-pack-id", "resource-pack-prompt",
+        "resource-pack-sha1", "resource-pack-hash", "rcon.password", "bug-report-link", "initial-enabled-packs",
+        "initial-disabled-packs",
+    ];
+    TEXT.contains(&key) || key.starts_with("management-server-") && !key.ends_with("-port") && !key.ends_with("-enabled")
 }
 
 /// Versions before 1.14 only understand numbers for difficulty and gamemode, newer ones use names.
@@ -49,6 +60,8 @@ pub fn get<'a>(properties: &'a [(String, String)], key: &str) -> Option<&'a str>
 
 /// Changes some options and leaves the rest of the file alone.
 pub fn write(server_dir: &Path, changes: &BTreeMap<String, String>) -> Result<()> {
+    static CHANGING: Mutex<()> = Mutex::new(());
+    let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
     let path = server_dir.join(FILE_NAME);
     let current = match fs::read(&path) {
         Ok(bytes) => decode(&bytes),

@@ -68,6 +68,10 @@ struct State {
     changed: bool,
     /// How often the container had run out of memory when the server was started.
     memory_kills: u64,
+    /// Where the output of the current run begins in the log.
+    run_start: u64,
+    /// Paper noticed that it hangs, and shuts itself down in an orderly way.
+    hung: bool,
 
     checked: Option<Checked>,
     review: Option<Review>,
@@ -273,6 +277,11 @@ impl Service {
         self.stopping.store(true, Ordering::Relaxed);
         archive::CANCELLED.store(true, Ordering::Relaxed);
         self.state().cancel_start = true;
+        // A start that's just about to launch gets to see that first
+        let waiting = Instant::now();
+        while !session::is_running() && self.state().main_job.is_some() && waiting.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(50));
+        }
         if session::is_running() {
             // Still wanted, so it comes back together with the container
             match session::stop(SHUTDOWN_TIMEOUT) {
@@ -303,6 +312,20 @@ impl Service {
     fn pending_properties() -> BTreeMap<String, String> {
         let read = || toml::from_str(&fs::read_to_string(state_dir().ok()?.join("pending.toml")).ok()?).ok();
         read().unwrap_or_default()
+    }
+
+    /// Changes what's waiting for the next start. Everything that does goes through here, so
+    /// changes made at the same time can't undo each other.
+    fn change_pending<T>(change: impl FnOnce(&mut BTreeMap<String, String>) -> Result<T>) -> Result<T> {
+        static CHANGING: Mutex<()> = Mutex::new(());
+        let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = Self::pending_properties();
+        let mut pending = before.clone();
+        let result = change(&mut pending)?;
+        if pending != before {
+            write_file(&state_dir()?.join("pending.toml"), &toml::to_string(&pending)?)?;
+        }
+        Ok(result)
     }
 }
 

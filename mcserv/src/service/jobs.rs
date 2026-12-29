@@ -101,6 +101,7 @@ impl Service {
         }
         let job = Job { title: title.into(), ..Default::default() };
         if needs != Needs::Side {
+            state.cancel_start = false;
             state.main_job = Some(job.clone());
         }
         if needs != Needs::Main {
@@ -144,8 +145,10 @@ impl Service {
                 service.forget_crashes();
             }
             let result = service.start(job, accept_risk, automatic);
-            if let (Err(error), true) = (&result, automatic) {
-                service.record_crash(&format!("{error:#}"));
+            match &result {
+                Err(error) if automatic && !error.is::<Unconfirmed>() => service.record_crash(&format!("{error:#}")),
+                Err(_) if !service.is_stopping() && !session::is_running() => service.set_wanted(false)?,
+                _ => {}
             }
             result
         })
@@ -155,7 +158,7 @@ impl Service {
         {
             let mut state = self.state();
             state.restart_at = None;
-            if state.main_job.as_ref().is_some_and(|job| job.title.starts_with("Starting")) {
+            if state.main_job.as_ref().is_some_and(|job| ["Starting the server", "Restarting the server"].contains(&job.title.as_str())) {
                 state.cancel_start = true;
                 return Ok(());
             }
@@ -168,13 +171,27 @@ impl Service {
     }
 
     pub fn begin_restart(self: &Arc<Self>, accept_risk: bool) -> Result<()> {
+        if let Some(risk) = self.state().snapshot.risk.clone().filter(|_| !accept_risk) {
+            bail!("{risk} Restart from the Server tab to confirm.");
+        }
         self.spawn("Restarting the server", Needs::Main, move |service, job| {
             service.forget_crashes();
+            // Better to find out now than when the server is off already
+            let wanted = service.config_or_default()?.server;
+            if !jarinstaller::installed_jar(&server_dir()?).is_some_and(|jar| is_for(&jar, &wanted)) {
+                job.step("Looking for the download");
+                let (download, _) = find_download(wanted.jar_type, &wanted.version)?;
+                java::find_java(download.java_version)?;
+            }
             if session::is_running() {
                 job.step("Saving and stopping");
                 service.stop_server()?;
             }
-            service.start(job, accept_risk, false)
+            let result = service.start(job, accept_risk, false);
+            if result.is_err() && !service.is_stopping() && !session::is_running() {
+                service.set_wanted(false)?;
+            }
+            result
         })
     }
 
@@ -216,33 +233,38 @@ impl Service {
     }
 
     fn start(&self, job: &Running, accept_risk: bool, automatic: bool) -> Result<String> {
-        self.state().cancel_start = false;
         let dir = server_dir()?;
-        let config = self.config_or_default()?;
-        let jar = self.jar(job, &dir, &config.server)?;
+        let mut server = self.config_or_default()?.server;
+        if automatic && let Some(launched) = launched() {
+            server = launched; // a version picked in the meantime waits for a restart by hand
+        }
+        let jar = self.jar(job, &dir, &server)?;
         let (java_version, java) = java::find_java(jar.java_version)?;
 
-        // Everything that was changed while the server was running
-        let mut changes = Self::pending_properties();
         let current = properties::read(&dir)?;
-        let world = changes.get("level-name").cloned().unwrap_or_else(|| worlds::active_name(&current));
+        let world = Self::pending_properties().get("level-name").cloned().unwrap_or_else(|| worlds::active_name(&current));
 
         self.protect_world(job, &world, &jar, accept_risk)?;
         worlds::link_for_old_versions(&dir, &world, &jar.released)?;
-        for (key, value) in worlds::prepare(&world, jar.jar_type, &jar.released)? {
-            changes.insert(key.into(), value);
-        }
-        for key in ["difficulty", "gamemode"] {
-            if let Some(value) = changes.get(key).map(String::as_str).or(properties::get(&current, key)) {
-                changes.insert(key.into(), properties::native_value(key, value, &jar.released));
+        let prepared = worlds::prepare(&world, jar.jar_type, &jar.released)?;
+        // Everything that was changed while the server was running, or since the start began
+        Self::change_pending(|changes| {
+            for (key, value) in prepared {
+                changes.insert(key.into(), value);
             }
-        }
-        // The container always listens here, .env decides which port that is from the outside
-        changes.insert("server-port".into(), "25565".into());
-        changes.insert("server-ip".into(), String::new());
-        changes.insert("level-name".into(), world.clone());
-        properties::write(&dir, &changes)?;
-        fs::remove_file(state_dir()?.join("pending.toml")).ok();
+            for key in ["difficulty", "gamemode"] {
+                if let Some(value) = changes.get(key).map(String::as_str).or(properties::get(&current, key)) {
+                    changes.insert(key.into(), properties::native_value(key, value, &jar.released));
+                }
+            }
+            // The container always listens here, .env decides which port that is from the outside
+            changes.insert("server-port".into(), "25565".into());
+            changes.insert("server-ip".into(), String::new());
+            changes.insert("level-name".into(), world.clone());
+            properties::write(&dir, changes)?;
+            changes.clear();
+            Ok(())
+        })?;
         // With this in place Minecraft doesn't need a separate first run
         write_file(&dir.join("eula.txt"), "# Accepted through mcserv: https://aka.ms/MinecraftEULA\neula=true\n")?;
 
@@ -255,22 +277,22 @@ impl Service {
         let since = self.log().next();
         let memory = java_memory(container_memory());
         let options = format!("-Xmx{}M {}", memory / 1024 / 1024, log4shell::protect(&dir, jar.jar_type, &jar.released)?);
-        if self.is_stopping() || self.state().cancel_start {
-            bail!("the start was cancelled");
-        }
+        self.ensure_not_cancelled()?;
         {
             let mut state = self.state();
             state.follower = Some(follower);
             state.ready = false;
             state.quitting = false;
             state.online.clear();
-            state.changed = false;
+            state.changed = !Self::pending_properties().is_empty();
+            state.run_start = since;
+            state.hung = false;
             state.memory_kills = memory_kills();
         }
         session::launch(&dir, &java, &options)?;
         self.state().was_running = true;
         self.set_wanted(true)?;
-        write_file(&state_dir()?.join("launched.toml"), &toml::to_string(&config.server)?)?;
+        write_file(&state_dir()?.join("launched.toml"), &toml::to_string(&server)?)?;
         let used = LastUsed { version: jar.version.clone(), released: jar.released.clone(), jar_type: jar.jar_type };
         worlds::set_last_used(&world, &used)?;
         if !existed {
@@ -285,6 +307,11 @@ impl Service {
         }
         let whitelist = properties::get(&properties::read(&dir)?, "white-list") == Some("true");
         Ok(format!("Server is ready, {} can join", if whitelist { "only whitelisted players" } else { "anyone" }))
+    }
+
+    fn ensure_not_cancelled(&self) -> Result<()> {
+        ensure!(!self.is_stopping() && !self.state().cancel_start, "the start was cancelled");
+        Ok(())
     }
 
     fn config_or_default(&self) -> Result<Config> {
@@ -311,7 +338,7 @@ impl Service {
     /// Returns the installed jar if it's the right one, and downloads it otherwise.
     fn jar(&self, job: &Running, dir: &Path, wanted: &ServerConfig) -> Result<InstalledJar> {
         let installed = jarinstaller::installed_jar(dir)
-            .filter(|jar| jar.version == wanted.version && jar.jar_type == wanted.jar_type);
+            .filter(|jar| is_for(jar, wanted));
         if let Some(jar) = &installed {
             // Paper keeps fixing versions after they're out. Not being able to check is no problem.
             let newer = jar.jar_type == JarType::Paper
@@ -336,11 +363,14 @@ impl Service {
                 released,
                 build: download.build.clone(),
             };
-            jarinstaller::install_jar(dir, &download, &jar, |done, total| job.progress(done, total))?;
+            jarinstaller::install_jar(dir, &download, &jar, |done, total| {
+                job.progress(done, total);
+                self.ensure_not_cancelled()
+            })?;
             Ok(jar)
         };
         match (download(), installed) {
-            (Err(error), Some(jar)) if jarinstaller::installed_jar(dir).as_ref() == Some(&jar) => {
+            (Err(error), Some(jar)) if self.ensure_not_cancelled().is_ok() && jarinstaller::installed_jar(dir).as_ref() == Some(&jar) => {
                 self.say(Tone::Info, format!("Using the current build, the update failed: {error:#}"));
                 Ok(jar)
             }
@@ -357,7 +387,12 @@ impl Service {
         if let Some(risk) = change.risk
             && !accept_risk
         {
-            bail!("{risk} Start the server yourself to confirm.");
+            bail!(Unconfirmed(format!("{risk} Start the server yourself to confirm.")));
+        }
+        // Trying again after a failed start would only push out other copies
+        let changed = worlds::folders(world)?.iter().filter_map(|folder| archive::last_change(folder)).max();
+        if backups::last_copy(world).is_some_and(|copied| changed.is_some_and(|changed| changed < copied)) {
+            return Ok(());
         }
         self.say(Tone::Info, format!("Backing up \"{world}\" first, as it's opened with {} now", change.what));
         self.pack_backup(job, world, None, Some("before version change"))?;
@@ -716,9 +751,15 @@ impl Service {
     // ---- Shared ----
 
     pub fn stop_reason(&self) -> String {
-        let log = self.log().since(0);
-        let out_of_memory = memory_kills() > self.state().memory_kills;
-        stop_reason(&log, out_of_memory)
+        let (run_start, kills, hung) = {
+            let state = self.state();
+            (state.run_start, state.memory_kills, state.hung)
+        };
+        if hung {
+            return "it froze for more than a minute".into();
+        }
+        let log = self.log().since(run_start);
+        stop_reason(&log, memory_kills() > kills)
     }
 
     pub fn active_world(&self) -> Result<String> {
@@ -747,12 +788,34 @@ impl Service {
         if !session::is_running() && self.state().main_job.is_none() {
             return properties::write(&server_dir()?, &changes);
         }
-        let mut pending = Self::pending_properties();
-        pending.extend(changes);
-        write_file(&state_dir()?.join("pending.toml"), &toml::to_string(&pending)?)?;
+        Self::change_pending(|pending| {
+            pending.extend(changes);
+            Ok(())
+        })?;
         self.note_change();
         Ok(())
     }
+}
+
+/// A start that nobody confirmed the risk of.
+#[derive(Debug)]
+struct Unconfirmed(String);
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
+/// What the server was last started with.
+pub fn launched() -> Option<ServerConfig> {
+    toml::from_str(&fs::read_to_string(state_dir().ok()?.join("launched.toml")).ok()?).ok()
+}
+
+fn is_for(jar: &InstalledJar, wanted: &ServerConfig) -> bool {
+    jar.version == wanted.version && jar.jar_type == wanted.jar_type
 }
 
 pub struct WorldChange {
@@ -841,7 +904,7 @@ fn stop_reason(log: &[String], out_of_memory: bool) -> String {
     if find("Incompatible mods found") || find("requires any version of") {
         return "a mod doesn't fit this version, or needs another mod. See the Console tab".into();
     }
-    if find("A single server tick took") || log.iter().any(|line| line.contains("The server has stopped responding")) {
+    if find("A single server tick took") {
         return "it froze for more than a minute".into();
     }
     let exception = recent().find(|line| {

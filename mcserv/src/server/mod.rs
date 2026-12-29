@@ -9,6 +9,7 @@ pub mod session;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 
@@ -53,6 +54,8 @@ pub fn socket_path() -> Result<PathBuf> {
 
 /// Replaces a file in one step, so a crash or full disk never leaves half of it behind.
 pub fn write_file(path: &Path, text: &str) -> Result<()> {
+    static WRITING: Mutex<()> = Mutex::new(()); // two at once would use the same temporary file
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let write = || -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;

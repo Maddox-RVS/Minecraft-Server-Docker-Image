@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use jiff::ZonedDateTime;
@@ -65,14 +66,21 @@ pub fn new_path(world: &str, reason: Option<&str>) -> Result<PathBuf> {
     let dir = backups_dir()?.join(world);
     fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
     let suffix = reason.map(|reason| format!("_{}", reason.replace(' ', "-"))).unwrap_or_default();
-    let mut time = ZonedDateTime::now();
-    loop {
-        let path = dir.join(format!("{}{suffix}.zip", time.strftime(TIME_FORMAT)));
-        if !path.exists() {
-            return Ok(path);
-        }
-        time = time.checked_add(jiff::Span::new().seconds(1))?;
-    }
+    Ok(dir.join(format!("{}{suffix}.zip", next_time(ZonedDateTime::now().datetime(), &list(world)).strftime(TIME_FORMAT))))
+}
+
+/// Names decide which backups are the oldest, so a new one always comes after the others, even when
+/// the clock was set back.
+fn next_time(now: DateTime, backups: &[Backup]) -> DateTime {
+    let newest = backups.first().and_then(|backup| DateTime::strptime(TIME_FORMAT, backup.file.get(..TIME_LENGTH)?).ok());
+    let after = newest.and_then(|newest| newest.checked_add(jiff::Span::new().seconds(1)).ok());
+    after.map_or(now, |after| after.max(now))
+}
+
+/// When the newest safety copy was made.
+pub fn last_copy(world: &str) -> Option<SystemTime> {
+    let copy = list(world).into_iter().find(|backup| backup.reason.is_some())?;
+    fs::metadata(backups_dir().ok()?.join(world).join(copy.file)).ok()?.modified().ok()
 }
 
 /// Deletes the oldest backups beyond the limit. Only called once a new one is safely stored.
@@ -123,6 +131,16 @@ pub fn ensure_space(size: u64, copied: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_backups_sort_last_even_if_the_clock_went_back() {
+        let time = |text: &str| DateTime::strptime(TIME_FORMAT, text).unwrap();
+        let backup = |file: &str| Backup { file: file.into(), time: String::new(), size: 0, reason: None };
+        let existing = [backup("2026-11-01_01-45-00_before-loading.zip"), backup("2026-10-31_10-00-00.zip")];
+        assert_eq!(next_time(time("2026-11-01_01-30-00"), &existing), time("2026-11-01_01-45-01"));
+        assert_eq!(next_time(time("2026-11-01_02-00-00"), &existing), time("2026-11-01_02-00-00"));
+        assert_eq!(next_time(time("2026-11-01_01-30-00"), &[]), time("2026-11-01_01-30-00"));
+    }
 
     #[test]
     fn names_hold_the_time_and_reason() {

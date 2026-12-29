@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::commands::{FIRST_PROPERTIES, HIDDEN_PROPERTIES};
-use super::jobs::{container_memory, java_memory, mark_played, was_played};
+use super::jobs::{Needs, container_memory, java_memory, mark_played, was_played};
 use super::{Service, State};
 use crate::addons;
 use crate::protocol::{Phase, Tone};
@@ -119,6 +119,12 @@ fn handle_line(state: &mut State, line: &str) -> bool {
             state.quitting = true;
         }
     }
+    if let Some((source, message)) = line.split_once("]: ")
+        && source.ends_with("Watchdog Thread/ERROR")
+        && message.starts_with("The server has stopped responding")
+    {
+        state.hung = true;
+    }
     if let Some((name, online)) = players::presence(line) {
         state.online.retain(|other| other != name);
         if online {
@@ -218,11 +224,17 @@ fn watch_server(service: &Arc<Service>) {
             return;
         }
     }
+    // Holds off a new start until this one is dealt with
+    let Ok(_job) = service.claim("Checking why the server stopped", Needs::Main) else { return };
     session::wait_for_exit();
     thread::sleep(Duration::from_millis(500)); // for its last words
-    let log = service.log().since(0);
+    let (run_start, hung) = {
+        let state = service.state();
+        (state.run_start, state.hung)
+    };
+    let log = service.log().since(run_start);
     service.server_ended();
-    if !crashed(session::exit_code(), &log) {
+    if !hung && !crashed(session::exit_code(), &log) {
         service.set_wanted(false).ok();
         service.say(Tone::Info, "The server was stopped with a command");
         return;
@@ -232,9 +244,7 @@ fn watch_server(service: &Arc<Service>) {
 
 fn crashed(exit_code: Option<i32>, log: &[String]) -> bool {
     let signs = ["Encountered an unexpected exception", "This crash report has been saved to", "Failed to start the minecraft server"];
-    // Paper shuts down in an orderly way when it hangs, but nobody asked it to
-    let hung = |line: &String| line.contains("Watchdog Thread/ERROR") && line.contains("The server has stopped responding");
-    exit_code != Some(0) || log.iter().any(hung) || log.iter().rev().take(300).any(|line| signs.iter().any(|sign| line.contains(sign)))
+    exit_code != Some(0) || log.iter().rev().take(300).any(|line| signs.iter().any(|sign| line.contains(sign)))
 }
 
 impl Service {
@@ -355,7 +365,7 @@ pub fn refresh(service: &Service) {
     let risk = server.as_ref().and_then(|server| {
         service.world_change(&next_world, &server.version, &released, server.jar_type)?.risk
     });
-    let launched = fs::read_to_string(dir.join(".mcserv/launched.toml")).ok().and_then(|text| toml::from_str(&text).ok());
+    let launched = super::jobs::launched();
     let memory_limit = container_memory();
     let port = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
 

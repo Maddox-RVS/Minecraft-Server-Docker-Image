@@ -15,7 +15,7 @@ use crate::protocol::{Command, Phase, Tone};
 use crate::provisioner::cfgmaker::JarType;
 use crate::provisioner::jarinstaller;
 use crate::server::players::{self, List};
-use crate::server::{properties, server_dir, session, state_dir, write_file};
+use crate::server::{properties, server_dir, session, state_dir};
 use crate::worlds::{self, backups};
 
 /// Managed elsewhere in the TUI, or fixed by the container.
@@ -190,19 +190,16 @@ impl Service {
                 properties::write(&server_dir()?, &change)?;
                 return Ok(());
             }
-            let mut pending = Self::pending_properties();
-            pending.extend(change);
-            write_file(&state_dir()?.join("pending.toml"), &toml::to_string(&pending)?)?;
+            Self::change_pending(|pending| {
+                pending.extend(change);
+                Ok(())
+            })?;
             self.note_change();
         }
         if !restart {
             return Ok(());
         }
-        let config = self.state().config.clone().context("the config isn't available yet")?.server;
-        let released = self.state().snapshot.released.clone();
-        if let Some(risk) = self.world_change(name, &config.version, &released, config.jar_type).and_then(|change| change.risk) {
-            bail!("{risk} Restart from the Server tab to confirm.");
-        }
+        super::monitor::refresh(self); // the risk is about the new world now
         self.begin_restart(false)
     }
 
@@ -241,15 +238,15 @@ impl Service {
 
     /// Keeps a switch that's waiting for a restart from pointing to a world that's gone.
     fn change_pending_world(&self, from: &str, to: Option<&str>) -> Result<()> {
-        let mut pending = Self::pending_properties();
-        if pending.get("level-name").is_none_or(|name| name != from) {
-            return Ok(());
-        }
-        match to {
-            Some(to) => pending.insert("level-name".into(), to.into()),
-            None => pending.remove("level-name"),
-        };
-        write_file(&state_dir()?.join("pending.toml"), &toml::to_string(&pending)?)
+        Self::change_pending(|pending| {
+            if pending.get("level-name").is_some_and(|name| name == from) {
+                match to {
+                    Some(to) => pending.insert("level-name".into(), to.into()),
+                    None => pending.remove("level-name"),
+                };
+            }
+            Ok(())
+        })
     }
 
     fn set_property(&self, key: &str, value: String) -> Result<()> {
@@ -258,6 +255,8 @@ impl Service {
         ensure!(!value.chars().any(char::is_control) && value.len() <= 4000, "that text can't be used");
         if let Some(choices) = properties::choices(key) {
             ensure!(choices.contains(&value.as_str()), "that isn't one of the choices");
+        } else if properties::is_text(key) {
+            // anything goes
         } else if matches!(current.as_str(), "true" | "false") {
             ensure!(matches!(value.as_str(), "true" | "false"), "this setting is either on or off");
         } else if current.parse::<i64>().is_ok() {

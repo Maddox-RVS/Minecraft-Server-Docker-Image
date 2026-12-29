@@ -15,12 +15,12 @@ pub fn client() -> Result<Client> {
         .build()?)
 }
 
-/// For large files: only fails once nothing arrives for a while, however long the whole thing takes.
+/// For large files, which can take a while on a slow connection.
 pub fn download_client() -> Result<Client> {
     Ok(Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(10))
-        .timeout(None)
+        .timeout(Duration::from_secs(30 * 60))
         .tcp_user_timeout(Duration::from_secs(60))
         .tcp_keepalive(Duration::from_secs(20))
         .build()?)

@@ -22,7 +22,7 @@ pub static CANCELLED: AtomicBool = AtomicBool::new(false);
 /// Always left free, as a full disk can damage the world that's being played.
 pub const RESERVED_SPACE: u64 = 512 * 1024 * 1024;
 /// Files above this are compressed straight into the archive instead of in memory first.
-const IN_MEMORY_LIMIT: u64 = 32 * 1024 * 1024;
+const IN_MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1_000_000;
 /// Changes all the time, belongs to a running server, or is litter from other computers.
 const SKIPPED: [&str; 4] = ["session.lock", ".DS_Store", "Thumbs.db", "__MACOSX"];
@@ -81,7 +81,15 @@ fn entries(root: &Path, prefix: &str) -> Result<Vec<Entry>> {
     while index < found.len() {
         if found[index].is_dir {
             let (path, name) = (found[index].path.clone(), found[index].name.clone());
-            for entry in fs::read_dir(&path).with_context(|| format!("could not read {}", path.display()))? {
+            let listing = match fs::read_dir(&path) {
+                // Deleted by the server in the meantime
+                Err(error) if index > 0 && error.kind() == io::ErrorKind::NotFound => {
+                    index += 1;
+                    continue;
+                }
+                listing => listing.with_context(|| format!("could not read {}", path.display()))?,
+            };
+            for entry in listing {
                 let entry = entry?;
                 let Ok(file_name) = entry.file_name().into_string() else { continue };
                 let Ok(metadata) = entry.metadata() else { continue }; // deleted in the meantime
@@ -208,7 +216,8 @@ fn pack_into(folders: &[(PathBuf, String)], part: &Path, mut progress: impl FnMu
     let failed = AtomicBool::new(false);
     let mut done = 0;
     thread::scope(|scope| -> Result<()> {
-        let (sender, results) = sync_channel::<Result<(Vec<u8>, u64)>>(workers);
+        // Little waits in memory at once, as Minecraft needs most of what the container can use
+        let (sender, results) = sync_channel::<Result<(Vec<u8>, u64)>>(2);
         for _ in 0..workers {
             let (sender, next, small, failed) = (sender.clone(), &next, &small, &failed);
             scope.spawn(move || {

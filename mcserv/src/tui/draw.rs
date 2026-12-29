@@ -142,6 +142,7 @@ fn draw_footer(app: &App, buffer: &mut Buffer, area: Rect) {
             let percent = job.progress.map(|progress| format!(" {:.0}%", progress * 100.0)).unwrap_or_default();
             format!("{} {}{percent}", spinner(app.tick), job.title)
         }
+        None if app.working > 0 => format!("{} One moment", spinner(app.tick)),
         None => return,
     };
     let start = area.right().saturating_sub(status.chars().count() as u16 + 1);
@@ -954,6 +955,28 @@ mod tests {
         }
         app.tab = Tab::Settings;
         assert!(render(&mut app, 80, 24).contains("hard"), "numbers from old versions get names");
+    }
+
+    #[test]
+    fn stale_refreshes_change_nothing_under_the_users_hands() {
+        let mut app = app();
+        app.tab = Tab::Settings;
+        press(&mut app, &[KeyCode::End, KeyCode::Up]);
+        while app.focused() != Some(Act::Property("max-players".into())) {
+            press(&mut app, &[KeyCode::Up]);
+        }
+        press(&mut app, &[KeyCode::Right]);
+        app.on_message(Message::Snapshot(Box::new(snapshot()))); // still has the old number
+        press(&mut app, &[KeyCode::Right]);
+        assert!(app.snapshot.properties.contains(&("max-players".into(), "22".into())));
+
+        // "Restart" appears above the focused item once the server runs
+        app.tab = Tab::Server;
+        app.snapshot.phase = Phase::Starting;
+        app.focus[0] = 1;
+        assert_eq!(app.focused(), Some(Act::JarType));
+        app.on_message(Message::Snapshot(Box::new(snapshot())));
+        assert_eq!(app.focused(), Some(Act::JarType));
     }
 
     #[test]

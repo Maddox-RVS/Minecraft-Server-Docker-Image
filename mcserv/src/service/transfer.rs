@@ -85,7 +85,8 @@ impl Service {
             _ => {}
         }
         drop(state);
-        names.into_iter().map(|name| (size(&dir.join(&name)), name)).map(|(size, name)| (name, size)).collect()
+        let finished = names.into_iter().filter(|name| !name.ends_with(".part"));
+        finished.map(|name| (size(&dir.join(&name)), name)).map(|(size, name)| (name, size)).collect()
     }
 }
 

@@ -689,6 +689,8 @@ pub struct UploadPopup {
     current: Option<String>,
     /// The check was accepted, so its outcome will show up in a snapshot.
     checking: bool,
+    /// How many snapshots in a row knew nothing about it. The first ones can still be older.
+    missing: usize,
     review: Option<Review>,
     name: String,
     error: Option<String>,
@@ -703,6 +705,7 @@ impl UploadPopup {
             selected: 0,
             current: None,
             checking: false,
+            missing: 0,
             review: None,
             name: String::new(),
             error: None,
@@ -721,8 +724,13 @@ impl UploadPopup {
                     self.review = Some(review.clone());
                 }
                 // The check ended without an outcome, for example because the container restarted
-                None if app.snapshot.side_job.is_none() => self.reset(),
-                None => {}
+                None if app.snapshot.side_job.is_none() => {
+                    self.missing += 1;
+                    if self.missing > 3 {
+                        self.reset();
+                    }
+                }
+                None => self.missing = 0,
             }
         }
         Step::Stay

@@ -41,7 +41,7 @@ pub fn install_jar(
     server_dir: &Path,
     download: &JarDownload,
     installed: &InstalledJar,
-    mut on_progress: impl FnMut(u64, u64),
+    mut on_progress: impl FnMut(u64, u64) -> Result<()>,
 ) -> Result<()> {
     let state_dir = server_dir.join(STATE_DIR);
     let part_path = state_dir.join("server.jar.part");
@@ -62,7 +62,7 @@ pub fn install_jar(
         sha1.update(&buffer[..count]);
         sha256.update(&buffer[..count]);
         downloaded += count as u64;
-        on_progress(downloaded, total);
+        on_progress(downloaded, total)?; // which is also how it gets cancelled
     }
     file.sync_all()?;
 
