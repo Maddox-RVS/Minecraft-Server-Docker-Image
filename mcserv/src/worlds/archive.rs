@@ -184,11 +184,17 @@ fn options(size: u64) -> SimpleFileOptions {
 }
 
 /// Packs folders into a zip, each under its own name. The file only appears once it's complete.
-pub fn pack(folders: &[(PathBuf, String)], target: &Path, progress: impl FnMut(u64, u64)) -> Result<()> {
+/// `rename` can put files somewhere else in it, or leave them out.
+pub fn pack(
+    folders: &[(PathBuf, String)],
+    target: &Path,
+    rename: impl Fn(&str) -> Option<String>,
+    progress: impl FnMut(u64, u64),
+) -> Result<()> {
     let mut part = target.as_os_str().to_os_string();
     part.push(".part");
     let part = PathBuf::from(part);
-    let result = pack_into(folders, &part, progress)
+    let result = pack_into(folders, &part, rename, progress)
         .and_then(|()| fs::rename(&part, target).context("could not finish the zip file"));
     if result.is_err() {
         fs::remove_file(&part).ok();
@@ -196,12 +202,18 @@ pub fn pack(folders: &[(PathBuf, String)], target: &Path, progress: impl FnMut(u
     result
 }
 
-fn pack_into(folders: &[(PathBuf, String)], part: &Path, mut progress: impl FnMut(u64, u64)) -> Result<()> {
+fn pack_into(
+    folders: &[(PathBuf, String)],
+    part: &Path,
+    rename: impl Fn(&str) -> Option<String>,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<()> {
     fs::remove_file(part).ok();
     let file = File::options().write(true).create_new(true).open(part).context("could not create the zip file")?;
     let mut entries_found = vec![];
     for (folder, name) in folders {
-        entries_found.extend(entries(folder, name)?);
+        let found = entries(folder, name)?.into_iter();
+        entries_found.extend(found.filter_map(|entry| Some(Entry { name: rename(&entry.name)?, ..entry })));
     }
     let total: u64 = entries_found.iter().map(|entry| entry.size).sum();
     let mut zip = ZipWriter::new(BufWriter::new(file));
@@ -407,7 +419,7 @@ mod tests {
         let (zip, out) = (dir.join("a.zip"), dir.join("out"));
         fs::create_dir(&out).unwrap();
         let mut last = (0, 0);
-        pack(&[(world, "castle".into())], &zip, |done, total| last = (done, total)).unwrap();
+        pack(&[(world, "castle".into())], &zip, |name| Some(name.into()), |done, total| last = (done, total)).unwrap();
         assert_eq!(last.0, last.1);
         assert!(!dir.join("a.zip.part").exists());
         unpack(&zip, &out, |_, _| {}).unwrap();

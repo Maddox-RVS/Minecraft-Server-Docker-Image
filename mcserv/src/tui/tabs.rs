@@ -453,6 +453,12 @@ fn change_backups(app: &mut App, timer: bool, step: isize) {
 
 fn change_property(app: &mut App, key: &str, step: isize) {
     let Some((_, value)) = app.snapshot.properties.iter_mut().find(|(name, _)| name == key) else { return };
+    if key == "online-mode" && value == "true" {
+        let text = "Stop checking accounts? Anyone can then join under any name, including those of your operators. \
+                    Players also get new, empty inventories.";
+        let command = Command::SetProperty { key: key.into(), value: "false".into() };
+        return app.popups.push(Popup::Confirm(Confirm::new("Check accounts", text, "Turn off", Choice::Send(command))));
+    }
     let new = match control(key, value) {
         Control::Switch(on) => (!on).to_string(),
         Control::Choice(choices, index) => {

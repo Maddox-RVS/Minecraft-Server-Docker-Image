@@ -528,8 +528,10 @@ impl Service {
                 mark_played(world);
             }
         }
+        let split = !is_backup && folders.first().is_some_and(|(main, _)| worlds::has_split_settings(main));
         let folders = if is_backup { folders } else { joined(folders) };
-        let result = archive::pack(&folders, &target, |done, total| job.progress(done, total));
+        let rename = |name: &str| if split { worlds::shared_name(name, world) } else { Some(name.into()) };
+        let result = archive::pack(&folders, &target, rename, |done, total| job.progress(done, total));
         if let Some(staging) = staging {
             fs::remove_dir_all(staging).ok();
         }

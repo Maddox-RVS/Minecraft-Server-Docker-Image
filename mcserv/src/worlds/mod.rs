@@ -304,6 +304,7 @@ pub fn prepare(name: &str, jar_type: JarType, released: &str) -> Result<Vec<(&'s
     if exists(name)? {
         if jar_type != JarType::Paper {
             join_dimensions(&folder)?;
+            share_settings(&folder)?;
         }
         let hardcore = level::read(&folder)?.hardcore;
         return Ok(vec![("hardcore", hardcore.to_string())]);
@@ -340,6 +341,54 @@ pub fn join_dimensions(world: &Path) -> Result<()> {
         fs::remove_dir_all(&part).ok();
     }
     Ok(())
+}
+
+/// Since version 26, Paper gives every dimension its own copy of what others keep once per world.
+/// Without the seed among them, vanilla doesn't even start.
+const SHARED: [&str; 6] = [
+    "world_gen_settings.dat", "game_rules.dat", "scheduled_events.dat", "weather.dat", "wandering_trader.dat",
+    "world_clocks.dat",
+];
+const DATA: &str = "data/minecraft";
+const OVERWORLD: &str = "dimensions/minecraft/overworld";
+
+/// Moves those settings back to where vanilla and Fabric look. Paper does the opposite by itself.
+fn share_settings(world: &Path) -> Result<()> {
+    if !has_split_settings(world) {
+        return Ok(());
+    }
+    fs::create_dir_all(world.join(DATA))?;
+    // The seed goes last, so if this gets interrupted the next start picks it up again
+    for file in SHARED.iter().rev() {
+        for other in ["the_nether", "the_end"] {
+            fs::remove_file(world.join("dimensions/minecraft").join(other).join(DATA).join(file)).ok();
+        }
+        match fs::rename(world.join(OVERWORLD).join(DATA).join(file), world.join(DATA).join(file)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).context("could not move the world's settings");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The same for a download, given the names in it: where a file belongs, or `None` to leave it out.
+pub fn shared_name(name: &str, world: &str) -> Option<String> {
+    let Some((place, file)) = name.rsplit_once('/').filter(|(_, file)| SHARED.contains(file)) else {
+        return Some(name.into());
+    };
+    let shared = format!("{world}/{DATA}");
+    if place == format!("{world}/{OVERWORLD}/{DATA}") {
+        return Some(format!("{shared}/{file}"));
+    }
+    let copy = place == shared || place.starts_with(&format!("{world}/dimensions/minecraft/the_")) && place.ends_with(DATA);
+    (!copy).then(|| name.into())
+}
+
+/// Whether a world's settings are the way Paper keeps them.
+pub fn has_split_settings(world: &Path) -> bool {
+    world.join(OVERWORLD).join(DATA).join(SHARED[0]).is_file()
 }
 
 fn has_chunks(dimension: &Path) -> bool {
@@ -387,6 +436,41 @@ mod tests {
         assert_eq!(WorldKind::available("2026-12-17").len(), 4);
         assert_eq!(WorldKind::LargeBiomes.property("2021-01-14"), "largebiomes");
         assert_eq!(WorldKind::LargeBiomes.property("2022-06-07T09:42:18+00:00"), "minecraft:large_biomes");
+    }
+
+    #[test]
+    fn papers_settings_are_shared_again() {
+        let dir = std::env::temp_dir().join(format!("mcserv-settings-{}", std::process::id()));
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("dimensions/minecraft/overworld/data/minecraft/world_gen_settings.dat", "seed");
+        write("dimensions/minecraft/overworld/data/minecraft/world_clocks.dat", "now");
+        write("dimensions/minecraft/overworld/data/minecraft/raids.dat", "stays");
+        write("dimensions/minecraft/the_nether/data/minecraft/world_gen_settings.dat", "copy");
+        write("data/minecraft/world_clocks.dat", "old");
+        assert!(has_split_settings(&dir));
+        share_settings(&dir).unwrap();
+        let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
+        assert_eq!(read("data/minecraft/world_gen_settings.dat").as_deref(), Some("seed"));
+        assert_eq!(read("data/minecraft/world_clocks.dat").as_deref(), Some("now"));
+        assert!(read("dimensions/minecraft/overworld/data/minecraft/raids.dat").is_some());
+        assert_eq!(read("dimensions/minecraft/the_nether/data/minecraft/world_gen_settings.dat"), None);
+        assert!(!has_split_settings(&dir));
+        share_settings(&dir).unwrap(); // vanilla's own layout stays as it is
+        assert!(read("data/minecraft/world_gen_settings.dat").is_some());
+        fs::remove_dir_all(dir).unwrap();
+
+        let shared = |name| shared_name(name, "w");
+        assert_eq!(
+            shared("w/dimensions/minecraft/overworld/data/minecraft/weather.dat").as_deref(),
+            Some("w/data/minecraft/weather.dat")
+        );
+        assert_eq!(shared("w/data/minecraft/weather.dat"), None);
+        assert_eq!(shared("w/dimensions/minecraft/the_end/data/minecraft/weather.dat"), None);
+        assert_eq!(shared("w/data/minecraft/scoreboard.dat").as_deref(), Some("w/data/minecraft/scoreboard.dat"));
     }
 
     #[test]

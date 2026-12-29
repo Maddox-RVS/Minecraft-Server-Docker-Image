@@ -1,5 +1,6 @@
-# Build the server manager here, so it always matches the processor it runs on
-FROM rust:1 AS builder
+# Build the server manager here, so it always matches the processor it runs on. This Debian release
+# is older than the Ubuntu below, which the finished program needs to run there.
+FROM rust:1-trixie AS builder
 ARG TARGETARCH
 WORKDIR /build
 COPY mcserv/Cargo.toml mcserv/Cargo.lock ./

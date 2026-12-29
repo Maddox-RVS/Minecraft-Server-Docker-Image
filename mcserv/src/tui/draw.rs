@@ -620,7 +620,7 @@ fn draw_backups(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     });
     app.scroll[app.tab as usize] = scroll;
     let covers = match every {
-        0 => format!("Tip: with a backup every day, {keep} of them cover about {}", period(1440 * keep as u64)),
+        0 => format!("Tip: a daily timer would cover about {}", period(1440 * keep as u64)),
         _ => format!("{keep} backup{} about {}", if keep == 1 { " covers" } else { "s cover" }, period(every * keep as u64)),
     };
     text(buffer, inner.x, rows.y + 2, inner.width, &covers, FAINT, false);
@@ -806,7 +806,7 @@ fn draw_diagnostics(app: &App, buffer: &mut Buffer, area: Rect, gap: u16) {
         ("Game speed", speed),
         ("Temperature", temperature),
         ("Network", (network, TEXT)),
-        ("Minecraft", (format!("{} of {} RAM", gibibytes(server), gibibytes(app.snapshot.memory_limit)), TEXT)),
+        ("Minecraft", (format!("{} RAM", gibibytes(server)), TEXT)),
         ("Processor", (stats.processor.replace("(R)", "").replace("(TM)", ""), TEXT)),
         ("Up for", (duration(stats.machine_uptime), TEXT)),
         ("System", (stats.system.clone(), TEXT)),
@@ -969,6 +969,16 @@ mod tests {
         app.on_message(Message::Snapshot(Box::new(snapshot()))); // still has the old number
         press(&mut app, &[KeyCode::Right]);
         assert!(app.snapshot.properties.contains(&("max-players".into(), "22".into())));
+
+        // Letting anyone in under any name is worth a second look
+        app.on_message(Message::Done(crate::protocol::Command::Stop, Ok(())));
+        let sent = app.working;
+        app.snapshot.properties.push(("online-mode".into(), "true".into()));
+        tabs::act(&mut app, Act::Property("online-mode".into()), 1);
+        assert!(render(&mut app, 80, 24).contains("any name") && app.working == sent);
+        press(&mut app, &[KeyCode::Char('y')]);
+        assert_eq!(app.working, sent + 1);
+        app.working = 0;
 
         // "Restart" appears above the focused item once the server runs
         app.tab = Tab::Server;

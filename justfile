@@ -65,6 +65,20 @@ containerize action="start" *args:
         ' bash "$1"
     }
 
+    # A new container has a new identity. ssh would refuse to connect until the old one is forgotten.
+    forget_old_identity() {
+        local host="[localhost]:$ssh_port" hosts="$HOME/.ssh/known_hosts" known current
+        if [ "$ssh_port" = 22 ]; then
+            host="localhost"
+        fi
+        known=$(ssh-keygen -F "$host" -f "$hosts" 2>/dev/null | awk '$2 == "ssh-ed25519" { print $3 }') || true
+        current=$(docker compose exec -T mcserver cat /etc/ssh/ssh_host_ed25519_key.pub | cut -d' ' -f2) || true
+        if [ -n "$known" ] && [ -n "$current" ] && ! grep -qxF "$current" <<< "$known"; then
+            ssh-keygen -R "$host" -f "$hosts" > /dev/null 2>&1 || true
+            echo "This is a new container, so ssh asks once whether you trust it."
+        fi
+    }
+
     # Create a new key pair and swap it in for the old one, here and in the container
     keygen() {
         need_running
@@ -123,6 +137,7 @@ containerize action="start" *args:
             echo "The container doesn't have your public key, so a new key pair is needed."
             keygen
         fi
+        forget_old_identity
 
         echo
         echo "The container is running. Manage your server with:"
