@@ -1,9 +1,43 @@
+# start (default), stop, enter, build, keygen, add-key <public key or file>, delete
 [working-directory: '.']
-containerize action="start":
+[positional-arguments]
+containerize action="start" *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    
+    shift
+
     key="$HOME/.ssh/mcserv"
+
+    # Settings, with defaults for a first run
+    if [ ! -f .env ]; then
+        printf '%s\n' \
+            '# Ports on this machine, change them if something else already uses them' \
+            'MINECRAFT_PORT=25565' \
+            'SSH_PORT=2200' \
+            '' \
+            '# The most memory everything in the container can use, Minecraft gets about 75% of it' \
+            'RAM=6G' > .env
+        echo "Created .env with the default ports and RAM"
+    fi
+    ssh_port=$(sed -n 's/^SSH_PORT=//p' .env | tail -1 | tr -d "\"' ")
+    ssh_port="${ssh_port:-2200}"
+
+    # Backups are named after the time on this machine, not UTC
+    if [ -z "${TZ:-}" ]; then
+        TZ=$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p')
+    fi
+    export TZ="${TZ:-UTC}"
+
+    is_running() {
+        [ -n "$(docker compose ps -q --status running mcserver)" ]
+    }
+
+    need_running() {
+        if ! is_running; then
+            echo "The container isn't running. Start it with: just containerize start"
+            exit 1
+        fi
+    }
 
     # Print the container's authorized keys (also works while it is stopped)
     container_keys() {
@@ -17,31 +51,44 @@ containerize action="start":
         container_keys | ssh-keygen -lf - 2>/dev/null | grep -F "$fingerprint" > /dev/null
     }
 
-    # Create a new key pair and swap it in for the old one, here and in the container
-    keygen() {
-        if [ -z "$(docker compose ps -q --status running mcserver)" ]; then
-            echo "The container isn't running. Start it with: just containerize start"
-            exit 1
-        fi
-
-        echo "Choose a password for the new SSH private key ($key)"
-        mkdir -p -m 700 "$HOME/.ssh"
-        rm -f "$key.new" "$key.new.pub"
-        ssh-keygen -q -t ed25519 -C mcserv -f "$key.new"
-
+    # Add a public key from stdin to the container, replacing the ones with the same name
+    install_key() {
         docker compose exec -T -u mcadmin mcserver bash -c '
             set -e
             umask 077
             keys=/home/mcadmin/.ssh/authorized_keys
             mkdir -p /home/mcadmin/.ssh
             touch "$keys"
-            { grep -v " mcserv$" "$keys" || true; cat; } > "$keys.new"
+            new=$(cat)
+            { NAME="$1" awk "{ name = \$0; sub(/^[^ ]+ [^ ]+ ?/, \"\", name) } name != ENVIRON[\"NAME\"]" "$keys"; printf "%s\n" "$new"; } > "$keys.new"
             mv "$keys.new" "$keys"
-        ' < "$key.new.pub"
+        ' bash "$1"
+    }
+
+    # Create a new key pair and swap it in for the old one, here and in the container
+    keygen() {
+        need_running
+
+        echo "Choose a password for the new SSH private key ($key)"
+        mkdir -p -m 700 "$HOME/.ssh"
+        rm -f "$key.new" "$key.new.pub"
+        ssh-keygen -q -t ed25519 -C mcserv -f "$key.new"
+
+        install_key mcserv < "$key.new.pub"
 
         mv "$key.new" "$key"
         mv "$key.new.pub" "$key.pub"
-        echo "New SSH key installed. Connect with: ssh -i $key -p 2200 mcadmin@localhost"
+        echo "New SSH key installed."
+    }
+
+    # Bind mounts that Docker creates itself would belong to root
+    prepare() {
+        mkdir -p mcserver backups
+        if [ "$(docker info --format '{{{{.MemoryLimit}}' 2>/dev/null)" = "false" ]; then
+            echo "Warning: this machine can't limit container memory, so RAM in .env has no effect on the container."
+            echo "On a Raspberry Pi, add this to the end of the line in /boot/firmware/cmdline.txt and reboot:"
+            echo "  cgroup_enable=memory cgroup_memory=1"
+        fi
     }
 
     if [ "{{action}}" = "start" ]; then
@@ -53,7 +100,18 @@ containerize action="start":
             fi
         fi
 
-        cargo build --release --manifest-path mcserv/Cargo.toml
+        prepare
+        docker compose build
+
+        # Settings or the image changed, so Docker would replace the container
+        if is_running && docker compose up -d --dry-run 2>&1 | grep -i 'recreate' > /dev/null; then
+            echo "Something changed, so the running container has to be replaced."
+            echo "Minecraft saves and stops first. Your worlds, backups and settings are kept, but you'll need a new SSH key."
+            read -rp "Continue? [y/N] " answer
+            if [[ ! "$answer" =~ ^[Yy]$ ]]; then
+                exit 0
+            fi
+        fi
         docker compose up -d
 
         if [ ! -f "$key" ]; then
@@ -66,17 +124,44 @@ containerize action="start":
             keygen
         fi
 
+        echo
+        echo "The container is running. Manage your server with:"
+        echo "  ssh -i $key -p $ssh_port mcadmin@localhost"
+        echo "Transfer files (key login, same key):"
+        echo "  sftp://files@localhost:$ssh_port"
+    elif [ "{{action}}" = "enter" ]; then
+        need_running
         docker compose exec -u mcadmin mcserver bash || true
     elif [ "{{action}}" = "keygen" ]; then
         keygen
+    elif [ "{{action}}" = "add-key" ]; then
+        need_running
+        if [ -f "$*" ]; then
+            public=$(cat -- "$*")
+        else
+            public="$*"
+        fi
+        if [ "$(printf '%s\n' "$public" | grep -c .)" != 1 ] || ! printf '%s\n' "$public" | ssh-keygen -lf - > /dev/null 2>&1 || [[ "$public" == *"PRIVATE KEY"* ]]; then
+            echo "That isn't a public key. On the other computer, create one with: ssh-keygen -t ed25519"
+            echo "Then run this here with the text of its .pub file: just containerize add-key \"ssh-ed25519 AAAA...\""
+            exit 1
+        fi
+        name=$(printf '%s' "$public" | cut -s -d' ' -f3-)
+        if [ "$name" = "mcserv" ] || [ -z "$name" ]; then
+            name="added-$(date +%s)"
+            public="$(printf '%s' "$public" | cut -d' ' -f1,2) $name"
+        fi
+        printf '%s\n' "$public" | install_key "$name"
+        echo "Added. That computer can now connect with: ssh -p $ssh_port mcadmin@<this machine's address>"
     elif [ "{{action}}" = "stop" ]; then
         docker compose stop
     elif [ "{{action}}" = "delete" ]; then
         docker compose down
         rm -f "$key" "$key.pub"
         echo "Removed SSH key pair: $key"
+        echo "Your worlds and backups are still in mcserver/ and backups/"
     elif [ "{{action}}" = "build" ]; then
-        cargo build --release --manifest-path mcserv/Cargo.toml
+        prepare
         docker compose build
     else
         echo "unknown action: {{action}}"

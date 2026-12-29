@@ -1,3 +1,12 @@
+# Build the server manager here, so it always matches the processor it runs on
+FROM rust:1 AS builder
+ARG TARGETARCH
+WORKDIR /build
+COPY mcserv/Cargo.toml mcserv/Cargo.lock ./
+COPY mcserv/src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,id=mcserv-target-${TARGETARCH},target=/build/target \
+    cargo build --release --locked && cp target/release/mcserv /usr/local/bin/mcserv
+
 # Base image
 FROM ubuntu:latest
 
@@ -20,7 +29,8 @@ RUN apt install -y apt-transport-https
 RUN apt install -y gpg
 RUN apt install -y ca-certificates
 
-# Create mcadmin user
+# Create mcadmin user (the base image's own user would be in the way of matching your user ID)
+RUN userdel -r ubuntu 2>/dev/null || true
 RUN useradd -m -s /bin/bash -G sudo mcadmin
 RUN echo "mcadmin:mcadmin" | chpasswd
 RUN chown -R mcadmin:mcadmin /home/mcadmin
@@ -35,12 +45,8 @@ RUN sudo apt update
 RUN sudo apt install -y temurin-8-jdk temurin-17-jdk temurin-21-jdk temurin-25-jdk
 RUN rm -rf /var/lib/apt/lists/*
 
-# Install rust
-ENV CARGO_HOME=/home/mcadmin/.cargo
-ENV RUSTUP_HOME=/home/mcadmin/.rustup
-ENV PATH="/home/mcadmin/.cargo/bin:${PATH}"
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-RUN rustup update
+# Accented letters and symbols work everywhere
+ENV LANG=C.UTF-8
 
 # Copy essential config files
 COPY /configs/bash/.bashrc /home/mcadmin/.bashrc
@@ -50,19 +56,22 @@ COPY /configs/fastfetch/config.jsonc /home/mcadmin/.config/fastfetch/config.json
 COPY /configs/fastfetch/minecraft_logo.ansi /home/mcadmin/.config/fastfetch/minecraft_logo.ansi
 RUN sudo chown -R mcadmin:mcadmin /home/mcadmin/.config
 
-# Copy server manager cli
-COPY /mcserv/target/release/mcserv /usr/local/bin/mcserv
-RUN sudo chown mcadmin:mcadmin /usr/local/bin/mcserv
-RUN sudo chmod +x /usr/local/bin/mcserv
-
-# Setup skeleton server
-RUN install -d -o mcadmin -g mcadmin /home/mcadmin/mcserver
+# Setup skeleton server, both folders are volumes on the host
+RUN install -d -o mcadmin -g mcadmin /home/mcadmin/mcserver /home/mcadmin/backups
 WORKDIR /home/mcadmin/mcserver
 
-# Configure SSH (key login only, the public key is copied in by 'just containerize')
-# Every SSH login gets the mcserv TUI and nothing else, for a shell use 'just containerize' on the host
-RUN printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nForceCommand /usr/local/bin/mcserv\nDisableForwarding yes\n' > /etc/ssh/sshd_config.d/00-mcserv.conf
-RUN mkdir -p /run/sshd
+# File transfers get their own login, which shares mcadmin's user ID so both can manage the files.
+# The folder around upload and download belongs to root, so neither can be renamed or removed.
+RUN useradd -M -o -u "$(id -u mcadmin)" -g mcadmin -d / -s /usr/sbin/nologin files
+RUN install -d -m 755 /srv/transfer
+RUN install -d -o mcadmin -g mcadmin /srv/transfer/upload /srv/transfer/download
 
-# Run sshd in the foreground, which keeps the container running
-CMD ["/usr/sbin/sshd", "-D", "-e"]
+# Configure SSH
+COPY /configs/ssh/00-mcserv.conf /etc/ssh/sshd_config.d/00-mcserv.conf
+RUN mkdir -p /run/sshd && /usr/sbin/sshd -t
+
+# Copy server manager and what starts it
+COPY --from=builder /usr/local/bin/mcserv /usr/local/bin/mcserv
+COPY /configs/container/entrypoint.sh /usr/local/bin/entrypoint.sh
+
+CMD ["/usr/local/bin/entrypoint.sh"]
