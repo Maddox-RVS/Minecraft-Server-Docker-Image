@@ -13,7 +13,7 @@ use super::field::TextField;
 use super::theme::*;
 use super::time_picker::TimePicker;
 use super::widgets::*;
-use crate::protocol::{Command, Review, UploadKind};
+use crate::protocol::{Command, Phase, Review, Tone, UploadKind};
 use crate::provisioner::Version;
 use crate::provisioner::cfgmaker::JarType;
 use crate::server::pack;
@@ -708,6 +708,10 @@ impl VersionPicker {
                 if let Some(version) = self.matching(app).get(self.selected).map(|version| version.id.clone()) {
                     let command = Command::SetVersion { version: version.clone(), clear_addons: app.snapshot.addon_count > 0 };
                     if app.snapshot.addon_count > 0 && Self::current(app) != Some(version.as_str()) {
+                        if app.snapshot.phase != Phase::Stopped {
+                            app.show(Tone::Bad, "Stop the server first. Switching deletes the plugins and mods.".into());
+                            return Step::Stay;
+                        }
                         app.popups.push(confirm_switch(app, &format!("{} {version}", self.jar_type), command));
                         return Step::Close;
                     }

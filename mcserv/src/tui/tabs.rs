@@ -261,6 +261,9 @@ pub fn act(app: &mut App, act: Act, step: isize) {
                 .iter()
                 .map(|jar_type| {
                     let clears = app.snapshot.addon_count > 0 && *jar_type != current;
+                    if clears && app.snapshot.phase != Phase::Stopped {
+                        return Entry::disabled(about(*jar_type));
+                    }
                     let command = Command::SetJarType { jar_type: *jar_type, clear_addons: clears };
                     let choice = if clears {
                         Choice::Open(Box::new(confirm_switch(app, &jar_type.to_string(), command)))
@@ -271,7 +274,11 @@ pub fn act(app: &mut App, act: Act, step: isize) {
                 })
                 .collect();
             let selected = JarType::ALL.iter().position(|jar_type| *jar_type == current).unwrap_or(0);
-            app.popups.push(Popup::Menu(Menu { title: "Jar type".into(), lines: vec![], entries, selected }));
+            let mut lines = vec![];
+            if app.snapshot.addon_count > 0 && app.snapshot.phase != Phase::Stopped {
+                lines.push("Stop the server first. Switching deletes the plugins and mods.".into());
+            }
+            app.popups.push(Popup::Menu(Menu { title: "Jar type".into(), lines, entries, selected }));
         }
         Act::Version => {
             app.fetch_versions(jar_type(app));
@@ -479,8 +486,10 @@ fn addon_menu(app: &mut App, file: &str) {
         let command = Command::SetAddonEnabled { file: file.into(), enabled: !addon.enabled };
         entries.push(Entry::new(label, Choice::Send(command)));
     } else {
-        lines.push(format!("Stop the server first to {} it.", label.to_lowercase()));
-        entries.push(Entry::disabled(label));
+        lines.push(format!("Stop the server first to {} or delete it.", label.to_lowercase()));
+        entries.extend([Entry::disabled(label), Entry::disabled("Delete")]);
+        app.popups.push(Popup::Menu(Menu { title: addon.name, lines, entries, selected: 0 }));
+        return;
     }
     let delete = Confirm::new(
         "Delete",

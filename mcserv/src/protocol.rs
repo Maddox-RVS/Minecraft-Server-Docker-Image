@@ -122,16 +122,16 @@ pub enum Command {
     SetJarType {
         /// The new jar type.
         jar_type: JarType,
-        /// Whether to delete all plugins and mods. The change is refused without this if there are
-        /// any.
+        /// Whether to delete all plugins and mods. If there are any, the change is refused without
+        /// this, and while the server is on.
         clear_addons: bool,
     },
     /// Selects the Minecraft version.
     SetVersion {
         /// The new version.
         version: String,
-        /// Whether to delete all plugins and mods. The change is refused without this if there are
-        /// any.
+        /// Whether to delete all plugins and mods. If there are any, the change is refused without
+        /// this, and while the server is on.
         clear_addons: bool,
     },
     /// Sets whether the version picker shows previews of a jar type.
@@ -212,7 +212,7 @@ pub enum Command {
     DeleteUpload(String),
     /// Installs these versions of plugins or mods from Modrinth.
     InstallAddons(Vec<String>),
-    /// Deletes an installed plugin or mod by its file name.
+    /// Deletes an installed plugin or mod by its file name while the server is off.
     DeleteAddon(String),
     /// Enables or disables a plugin or mod while the server is off.
     SetAddonEnabled {
