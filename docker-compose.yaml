@@ -9,7 +9,27 @@ services:
     image: mcserver-image
     container_name: mcserv-26-4-container
 
+    # Comes back after a reboot, unless you stopped it yourself
+    init: true
+    restart: unless-stopped
+    # Long enough for Minecraft to save its world
+    stop_grace_period: 3m
+
+    # The ports, RAM and time zone are set in .env
+    mem_limit: ${RAM:-6G}
+    memswap_limit: ${RAM:-6G}
+    environment:
+      TZ: ${TZ:-UTC}
+      MINECRAFT_PORT: ${MINECRAFT_PORT:-25565}
+      SSH_PORT: ${SSH_PORT:-2200}
+      PACK_PORT: ${PACK_PORT:-25566}
     ports:
-      - "25565:25565"
-      - "25575:25575"
-      - "2200:22"
+      - "${MINECRAFT_PORT:-25565}:25565"
+      - "${SSH_PORT:-2200}:22"
+      # Players download an uploaded resource pack from here
+      - "${PACK_PORT:-25566}:25566"
+
+    volumes:
+      # The z gives the container access on systems with SELinux, others ignore it
+      - ./mcserver:/home/mcadmin/mcserver:z
+      - ./backups:/home/mcadmin/backups:z

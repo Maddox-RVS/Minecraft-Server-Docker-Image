@@ -1,54 +1,31 @@
+//! A Minecraft server manager for a container.
+//!
+//! The program has two modes. `mcserv service` runs the background service, which owns the
+//! Minecraft server. Without an argument it runs the terminal interface, which controls the service
+//! over a socket.
+
+pub mod addons;
+pub mod client;
+pub mod modrinth;
+pub mod protocol;
 pub mod provisioner;
+pub mod schedule;
+pub mod server;
+pub mod service;
+pub mod stats;
+pub mod tui;
+pub mod worlds;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
-
-#[derive(Parser)]
-#[command(name="mcserv", about="CLI tool used to help manage a Minecraft server.")]
-pub struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    #[command(about="Display current server status")]
-    Status,
-
-    #[command(about="Start the Minecraft server")]
-    Start,
-
-    #[command(about="Gracefully stop the Minecraft server")]
-    Stop,
-
-    #[command(about="Configure the server's jar version, MOTD, difficulty, world, etc...")]
-    Config,
-
-    #[command(about="Create and manage worlds")]
-    World,
-
-    #[command(about="Modify the whitelist for the server")]
-    Whitelist,
-
-    #[command(about="Configure how worlds are backed up")]
-    Backup,
-}
-
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-
-    match cli.command {
-        Commands::Status => println!("Status"),
-        Commands::Start => {
-            println!("Start");
-            
-        },
-        Commands::Stop => println!("Stop"),
-        Commands::Config => println!("Config"),
-        Commands::World => println!("World"),
-        Commands::Whitelist => println!("Whitelist"),
-        Commands::Backup => println!("Backup"),
+/// Runs the service or the terminal interface, depending on the first argument.
+///
+/// # Errors
+///
+/// Returns the error that ended the service or the interface.
+fn main() -> anyhow::Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        // The container starts one service
+        Some("service") => service::run(),
+        // Every SSH login starts its own interface
+        _ => tui::run(),
     }
-
-    Ok(())
 }
