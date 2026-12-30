@@ -11,6 +11,7 @@ use crate::server::pack::Link;
 use crate::server::players::List;
 use crate::server::properties;
 use crate::worlds::archive::size_text;
+use crate::worlds::backups::Backup;
 use crate::worlds::WorldState;
 
 /// A page of the TUI.
@@ -166,6 +167,11 @@ pub fn settings(app: &App) -> (Vec<&(String, String)>, Vec<&(String, String)>) {
     (common, advanced)
 }
 
+/// Returns the normal backups of the active world, and its safety copies.
+pub fn backups(app: &App) -> (Vec<&Backup>, Vec<&Backup>) {
+    app.snapshot.backups.iter().partition(|backup| backup.reason.is_none())
+}
+
 /// Returns the selected jar type.
 pub fn jar_type(app: &App) -> JarType {
     app.snapshot.config.as_ref().map(|config| config.server.jar_type).unwrap_or_default()
@@ -193,7 +199,8 @@ pub fn items(app: &App) -> Vec<Act> {
             [Act::NewWorld, Act::UploadWorld].into_iter().chain(worlds).collect()
         }
         Tab::Backups => {
-            let backups = snapshot.backups.iter().map(|backup| Act::Backup(backup.file.clone()));
+            let (normal, copies) = backups(app);
+            let backups = normal.into_iter().chain(copies).map(|backup| Act::Backup(backup.file.clone()));
             [Act::BackUp, Act::BackupTimes, Act::BackupKeep].into_iter().chain(backups).collect()
         }
         Tab::Addons if addons::folder(jar_type(app)).is_none() => vec![],
@@ -441,12 +448,12 @@ fn backup_menu(app: &mut App, file: &str) {
     let Some(backup) = app.snapshot.backups.iter().find(|backup| backup.file == file).cloned() else { return };
     let world = app.snapshot.active_world.clone();
     let mut lines = vec![format!("{} ({})", backup.time, size_text(backup.size))];
-    lines.extend(backup.reason.iter().map(|reason| format!("Made {reason}")));
+    lines.extend(backup.reason.iter().map(|reason| format!("Saved automatically {reason}, so you can undo it.")));
     let mut entries = vec![];
     if app.snapshot.phase == Phase::Stopped {
         let load = Confirm::new(
             "Load backup",
-            format!("Replace \"{world}\" with this backup? A copy of the current world is kept in the list."),
+            format!("Replace \"{world}\" with this backup? The current world is saved first and becomes the new safety copy."),
             "Load",
             Choice::Send(Command::LoadBackup(file.into())),
         );
@@ -463,7 +470,7 @@ fn backup_menu(app: &mut App, file: &str) {
         Choice::Send(Command::DeleteBackup(file.into())),
     );
     entries.push(Entry::danger("Delete", Choice::Open(Box::new(Popup::Confirm(delete)))));
-    app.popups.push(Popup::Menu(Menu { title: "Backup".into(), lines, entries, selected: 0 }));
+    app.popups.push(Popup::Menu(Menu { title: if backup.reason.is_some() { "Safety copy" } else { "Backup" }.into(), lines, entries, selected: 0 }));
 }
 
 /// Opens the menu of the backup times, or the popup that adds the first one.

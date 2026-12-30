@@ -18,6 +18,7 @@ use crate::provisioner::cfgmaker::JarType;
 use crate::server::log::clean;
 use crate::server::pack::Link;
 use crate::server::players::List;
+use crate::worlds::backups::{Backup, KEPT_COPIES};
 use crate::worlds::WorldState;
 use crate::worlds::archive::{RESERVED_SPACE, size_text};
 
@@ -127,8 +128,11 @@ fn draw_footer(app: &App, buffer: &mut Buffer, area: Rect) {
     fill(buffer, area, PANEL_DARK);
     let keys: &[(&str, &str)] = match (app.popups.last(), app.tab) {
         (Some(popup), _) => popup.keys(),
+        (_, Tab::Console) if app.arrows_choose() => {
+            &[("▲ ▼", "choose"), ("Tab", "complete"), ("Enter", "send"), ("◀ ▶", "move"), ("Esc", "clear")]
+        }
         (_, Tab::Console) if !app.console.input.is_empty() => {
-            &[("Enter", "send"), ("Tab", "complete"), ("◀ ▶", "cursor"), ("Esc", "clear"), ("▲ ▼", "history")]
+            &[("Enter", "send"), ("Tab", "complete"), ("◀ ▶", "move"), ("Esc", "clear"), ("▲ ▼", "history")]
         }
         (_, Tab::Console) => &[("Enter", "send"), ("▲ ▼", "history"), ("PgUp PgDn", "scroll"), ("Tab", "next tab"), ("Ctrl+C", "disconnect")],
         (_, Tab::Diagnostics) => &[("Tab", "next tab"), ("Q", "disconnect")],
@@ -177,6 +181,8 @@ enum Line {
     Item(Act),
     /// A heading.
     Heading(String),
+    /// A remark.
+    Note(String),
     /// An empty line.
     Gap,
 }
@@ -206,6 +212,9 @@ fn draw_list(app: &mut App, buffer: &mut Buffer, area: Rect, lines: &[Line], dra
             Line::Gap => {}
             Line::Heading(heading) => {
                 text(buffer, spot.x + 2, spot.y, spot.width - 2, heading, GOLD, true);
+            }
+            Line::Note(note) => {
+                text(buffer, spot.x + 2, spot.y, spot.width - 2, note, FAINT, false);
             }
             Line::Item(act) => {
                 let focused = popups_closed && Some(act) == focused.as_ref();
@@ -469,7 +478,8 @@ fn draw_suggestions(app: &App, buffer: &mut Buffer, area: Rect) {
     let list = Rect { height: area.bottom() - list.y, ..list };
     let inner = panel(buffer, list, "Suggestions");
     if words.len() > 1 {
-        text_right(buffer, list.right() - 2, list.y, &format!(" Tab for the next of {} ", words.len()), MUTED, false);
+        let keys = if app.arrows_choose() { "▲ ▼ or Tab" } else { "Tab" };
+        text_right(buffer, list.right() - 2, list.y, &format!(" {keys} to choose from {} ", words.len()), MUTED, false);
     }
     let first = selected.map_or(0, |selected| (selected + 1).saturating_sub(rows));
     let widest = words.iter().skip(first).take(rows).map(|suggestion| suggestion.word.chars().count()).max().unwrap_or(0);
@@ -668,10 +678,20 @@ fn draw_backups(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     text(buffer, inner.x, rows.y + 2, inner.width, &covers, FAINT, false);
 
     let inner = panel(buffer, list, &format!("Backups of {}", app.snapshot.active_world));
-    if app.snapshot.backups.is_empty() {
-        text(buffer, inner.x, inner.y, inner.width, "This world has no backups yet", FAINT, false);
+    let (normal, copies) = tabs::backups(app);
+    let item = |backup: &&Backup| Line::Item(Act::Backup(backup.file.clone()));
+    let mut lines = vec![Line::Heading(format!("Backups ({})", kept(backups.keep)))];
+    lines.extend(normal.iter().map(item));
+    if normal.is_empty() {
+        lines.push(Line::Note("This world has no backups yet".into()));
     }
-    let lines: Vec<Line> = app.snapshot.backups.iter().map(|backup| Line::Item(Act::Backup(backup.file.clone()))).collect();
+    lines.extend(leftover(normal.len(), backups.keep));
+    if !copies.is_empty() {
+        lines.extend([Line::Gap, Line::Heading(format!("Safety copy ({})", kept(KEPT_COPIES)))]);
+        lines.push(Line::Note("Lets you undo a load or a version change".into()));
+        lines.extend(copies.iter().map(item));
+        lines.extend(leftover(copies.len(), KEPT_COPIES));
+    }
     draw_list(app, buffer, row_area(inner), &lines, |app, buffer, line, act, focused| {
         let Act::Backup(file) = act else { return };
         let Some(backup) = app.snapshot.backups.iter().find(|backup| backup.file == *file) else { return };
@@ -685,6 +705,19 @@ fn draw_backups(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
         text_right(buffer, line.right() - 2, line.y, &details, FAINT, false);
     });
     draw_downloads(app, buffer, ready);
+}
+
+/// Describes how many backups of a kind are kept.
+fn kept(count: usize) -> String {
+    if count == 1 { "only the newest is kept".into() } else { format!("the newest {count} are kept") }
+}
+
+/// Returns a remark if there are more backups of a kind than are kept, as the service only deletes
+/// old ones after it makes a new backup.
+fn leftover(count: usize, keep: usize) -> Option<Line> {
+    let extra = count.checked_sub(keep.max(1)).filter(|extra| *extra > 0)?;
+    let subject = if extra == 1 { "The oldest is".into() } else { format!("The oldest {extra} are") };
+    Some(Line::Note(format!("{subject} deleted at the next backup")))
 }
 
 // ---- Plugins and mods ----
@@ -1214,6 +1247,25 @@ mod tests {
     }
 
     #[test]
+    fn safety_copies_are_listed_apart() {
+        let mut app = app();
+        app.tab = Tab::Backups;
+        let backup = |file: &str, reason: Option<&str>| Backup { file: file.into(), time: file.into(), size: 5, reason: reason.map(str::to_string) };
+        let copy = Some("before loading a backup");
+        app.snapshot.config.as_mut().unwrap().backups.keep = 2;
+        app.snapshot.backups = vec![backup("copy-2", copy), backup("normal-2", None), backup("copy-1", copy), backup("normal-1", None)];
+        let screen = render(&mut app, 100, 40);
+        let found = ["Backups (the newest 2 are kept)", "normal-2", "normal-1", "Safety copy (only the newest is kept)", "copy-2", "copy-1", "The oldest is deleted at the next backup"]
+            .map(|part| screen.find(part).unwrap_or_else(|| panic!("{part} is missing:\n{screen}")));
+        assert!(found.is_sorted() && screen.matches("at the next backup").count() == 1, "{screen}");
+        // The keys follow the order on the screen
+        press(&mut app, &[KeyCode::Down; 5]);
+        press(&mut app, &[KeyCode::Enter]);
+        let screen = render(&mut app, 100, 40);
+        assert!(screen.contains("copy-2 (") && screen.contains("Saved automatically before loading"), "{screen}");
+    }
+
+    #[test]
     fn tab_completes_commands() {
         let mut app = app();
         app.tab = Tab::Console;
@@ -1234,6 +1286,44 @@ mod tests {
         assert_eq!(app.last_sent, Some(Command::Console("/time set ".into())));
         press(&mut app, &[KeyCode::Tab]); // without text, it opens the next tab
         assert_eq!(app.tab, Tab::Players);
+    }
+
+    #[test]
+    fn arrows_choose_suggestions_or_earlier_commands() {
+        use KeyCode::{Backspace, Char, Down, Enter, Esc, Up};
+        let mut app = app();
+        app.tab = Tab::Console;
+        let lines = ["time (add|set)", "title <targets>", "stop"].map(str::to_string).into();
+        app.on_message(Message::Usage(String::new(), Some(crate::protocol::Usage { lines, nested: true })));
+        let check = |app: &mut App, keys: &[KeyCode], text: &str| {
+            press(app, keys);
+            assert_eq!(app.console.input.value(), text, "{keys:?}");
+        };
+        for command in ["/time", "list"] {
+            app.on_paste(command);
+            press(&mut app, &[Enter]);
+        }
+        // With a slash, they go through the suggestions and around the end
+        app.on_paste("/ti");
+        assert!(render(&mut app, 64, 20).contains("▲ ▼ choose"));
+        check(&mut app, &[Down], "/time");
+        check(&mut app, &[Down], "/title");
+        check(&mut app, &[Down], "/time");
+        check(&mut app, &[Up], "/title");
+        // Without one, they go through the history and return to the unfinished text
+        check(&mut app, &[Esc, Char('t'), Char('i'), Down], "ti");
+        assert!(render(&mut app, 64, 20).contains("▲ ▼ history"));
+        check(&mut app, &[Up], "list");
+        check(&mut app, &[Up], "/time");
+        // An earlier command with a slash does not stop them
+        check(&mut app, &[Down], "list");
+        check(&mut app, &[Down], "ti");
+        // Once edited, it is like any other text
+        check(&mut app, &[Up, Up, Backspace, Backspace], "/ti");
+        check(&mut app, &[Up], "/title");
+        // Without suggestions, the history is available
+        check(&mut app, &[Esc, Char('/'), Char('x'), Up], "list");
+        check(&mut app, &[Down], "/x");
     }
 
     #[test]

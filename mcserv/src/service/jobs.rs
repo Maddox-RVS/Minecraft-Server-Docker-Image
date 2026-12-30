@@ -473,7 +473,8 @@ impl Service {
 
     /// Backs up a world before different software opens it for the first time.
     ///
-    /// Nothing happens if the world is unchanged since its last copy of this kind.
+    /// Nothing happens if the world is unchanged since its last copy of this kind, or if this
+    /// version was started before but did not get to save the world.
     ///
     /// # Errors
     ///
@@ -489,10 +490,11 @@ impl Service {
             bail!(Unconfirmed(format!("{risk} Start the server yourself to confirm.")));
         }
         const REASON: &str = "before version change";
-        // Another copy after a failed start would push out older ones. Copies from loading a
-        // backup do not count, because they hold the world that the backup replaced.
+        // Another copy after a failed start would replace the one from before the change. Copies
+        // from loading a backup do not count, because they hold the world that the backup replaced.
+        let retried = worlds::last_used(world).is_some_and(|last| last.version == jar.version && last.jar_type == jar.jar_type);
         let changed = worlds::folders(world)?.iter().filter_map(|folder| archive::last_change(folder)).max();
-        if backups::last_copy(world, REASON).is_some_and(|copied| changed.is_some_and(|changed| changed < copied)) {
+        if backups::last_copy(world, REASON).is_some_and(|copied| retried || changed.is_some_and(|changed| changed < copied)) {
             return Ok(());
         }
         self.say(Tone::Info, format!("Backing up \"{world}\" first, as it's opened with {} now", change.what));

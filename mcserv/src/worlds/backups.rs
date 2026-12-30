@@ -24,7 +24,7 @@ const SHORT_FORMAT: &str = "%Y-%m-%d_%H-%M-%S";
 /// The length of a time in [`SHORT_FORMAT`].
 const SHORT_LENGTH: usize = 19;
 /// The number of safety copies to keep per world, in addition to the normal backups.
-const KEPT_COPIES: usize = 3;
+pub const KEPT_COPIES: usize = 1;
 
 /// A stored backup.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
