@@ -21,6 +21,7 @@ use crate::provisioner::cfgmaker::{self, Config, JarType, ServerConfig};
 use crate::provisioner::jarinstaller::{self, InstalledJar};
 use crate::provisioner::{find_download, paper};
 use crate::server::log::{self, LogFollower};
+use crate::server::pack::{self, Link};
 use crate::server::{copy_file, java, log4shell, properties, server_dir, session, state_dir, transfer_dir, write_file};
 use crate::worlds::{self, LastUsed, archive, backups, import};
 
@@ -321,6 +322,14 @@ impl Service {
             changes.insert("server-port".into(), "25565".into());
             changes.insert("server-ip".into(), String::new());
             changes.insert("level-name".into(), world.clone());
+            // The port and the version can have changed since the pack was uploaded
+            let url = changes.get("resource-pack").map(String::as_str).or(properties::get(&current, "resource-pack"));
+            let link = url.and_then(Link::parse);
+            if let Some(link) = &link {
+                changes.insert("resource-pack".into(), Link { port: pack_port(), ..link.clone() }.to_string());
+                changes.insert(pack::checksum_option(&jar.released).into(), link.checksum.clone());
+            }
+            pack::clean(link.as_ref().map(|link| link.checksum.as_str()));
             properties::write(&dir, changes)?;
             changes.clear();
             Ok(())
@@ -347,6 +356,7 @@ impl Service {
             state.changed = !Self::pending_properties().is_empty();
             state.run_start = since;
             state.hung = false;
+            state.usages.clear();
             state.memory_kills = memory_kills();
         }
         session::launch(&dir, &java, &options)?;
@@ -580,15 +590,39 @@ impl Service {
             service.note_backup_time()?;
             let live = session::is_running();
             if live {
-                session::send("say Backup started")?;
+                service.announce("Saving a backup of the world. You can keep playing.", "yellow")?;
             }
             let result = service.pack_backup(job, &world, None, None);
             if live && session::is_running() {
-                session::send(if result.is_ok() { "say Backup finished" } else { "say Backup failed" }).ok();
+                let (message, color) = match &result {
+                    Ok(_) => ("Backup finished!", "green"),
+                    Err(_) => ("The backup failed.", "red"),
+                };
+                service.announce(message, color).ok();
             }
             let size = result.context("the backup failed")?;
             Ok(format!("Backed up \"{world}\" ({})", archive::size_text(size)))
         })
+    }
+
+    /// Shows the players online a message about a backup in the game's chat.
+    ///
+    /// The message must not contain quotes or backslashes. Versions before 1.7 show it without
+    /// colors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server's console cannot be reached.
+    fn announce(&self, message: &str, color: &str) -> Result<()> {
+        if self.state().online.is_empty() {
+            return Ok(()); // "tellraw" complains if there is nobody to tell
+        }
+        if self.installed_released().as_str() < "2013-10-22" {
+            return session::send(&format!("say {message}"));
+        }
+        session::send(&format!(
+            r#"tellraw @a {{"text":"","extra":[{{"text":"[","color":"dark_gray"}},{{"text":"Backup","color":"gold","bold":true}},{{"text":"] ","color":"dark_gray"}},{{"text":"{message}","color":"{color}"}}]}}"#
+        ))
     }
 
     /// Returns whether a world can be packed.
@@ -815,6 +849,16 @@ impl Service {
                     let notes = replaced.iter().map(|file| format!("Replaces {file}")).collect();
                     (format!("{} {}", addon.name, addon.version).trim().to_string(), notes, Checked::Addon(path))
                 }),
+                UploadKind::ResourcePack => pack::check(&path).map(|()| {
+                    let properties = service.state().snapshot.properties.clone();
+                    let link = properties::get(&properties, "resource-pack").and_then(Link::parse);
+                    let port = pack_port();
+                    let notes = vec![
+                        format!("Players download the pack from this machine, on port {port}. They need to reach that port, just like the one for Minecraft."),
+                        "Use the address that players join with. With localhost, it only works on this machine.".into(),
+                    ];
+                    (link.map(|link| link.address).unwrap_or_default(), notes, Checked::ResourcePack(path))
+                }),
                 UploadKind::World => import::check(&path, |done, total| job.progress(done, total))
                     .map(|checked| service.review_world(checked, path)),
             };
@@ -862,8 +906,8 @@ impl Service {
 
     /// Imports the checked upload and removes it from the upload folder.
     ///
-    /// `name` is the name for a world, and is ignored for an add-on. The checked upload stays
-    /// available after a failure.
+    /// `name` is the name for a world or the address for a resource pack, and is ignored for an
+    /// add-on. The checked upload stays available after a failure.
     ///
     /// # Errors
     ///
@@ -885,6 +929,10 @@ impl Service {
                 self.note_change();
                 (format!("Installed {}", addon.name), upload)
             }),
+            Checked::ResourcePack(upload) => pack::check_address(name)
+                .and_then(|()| pack::install(upload))
+                .and_then(|checksum| self.use_pack(name, &checksum))
+                .map(|()| ("Installed the resource pack".into(), upload)),
         };
         match result {
             Ok((message, upload)) => {
@@ -901,6 +949,29 @@ impl Service {
                 Err(error)
             }
         }
+    }
+
+    /// Lets players download the pack with this checksum from an address.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the address is not valid or the options cannot be changed.
+    pub fn use_pack(&self, address: &str, checksum: &str) -> Result<()> {
+        pack::check_address(address)?;
+        let link = Link { address: address.into(), port: pack_port(), checksum: checksum.into() };
+        let mut changes = self.pack_checksum(checksum);
+        changes.insert("resource-pack".into(), link.to_string());
+        self.set_properties(changes)
+    }
+
+    /// Returns the changes that set the checksum of the resource pack.
+    pub fn pack_checksum(&self, checksum: &str) -> BTreeMap<String, String> {
+        let option = pack::checksum_option(&self.installed_released());
+        let known = self.state().snapshot.properties.clone();
+        // An option of another version stays in the file, so it has to change as well
+        let options = ["resource-pack-sha1", "resource-pack-hash"].into_iter();
+        let used = options.filter(|name| *name == option || properties::get(&known, name).is_some());
+        used.map(|name| (name.into(), checksum.into())).collect()
     }
 
     /// Discards the outcome of the last check, along with its unpacked files.
@@ -1065,6 +1136,11 @@ pub fn container_memory() -> u64 {
         .find_map(|path| fs::read_to_string(path).ok())
         .and_then(|text| text.trim().parse().ok());
     limit.unwrap_or(u64::MAX).min(machine)
+}
+
+/// Returns the port on the host from which players download the resource pack.
+pub fn pack_port() -> String {
+    std::env::var("PACK_PORT").unwrap_or_else(|_| "25566".into())
 }
 
 /// Returns the maximum heap size for a memory limit, in bytes.

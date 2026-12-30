@@ -1,7 +1,9 @@
 //! The terminal interface shown to every SSH login.
 
 mod app;
+mod completion;
 mod draw;
+mod field;
 mod popup;
 mod tabs;
 mod theme;

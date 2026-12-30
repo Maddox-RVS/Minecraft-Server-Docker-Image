@@ -6,6 +6,7 @@ use crate::addons;
 use crate::protocol::{Command, Phase, Tone, UploadKind};
 use crate::provisioner::cfgmaker::JarType;
 use crate::schedule::ClockTime;
+use crate::server::pack::Link;
 use crate::server::players::List;
 use crate::server::properties;
 use crate::worlds::archive::size_text;
@@ -110,7 +111,7 @@ pub enum Act {
 }
 
 /// The common settings: the name of the option, its label and a hint.
-pub const COMMON: [(&str, &str, &str); 14] = [
+pub const COMMON: [(&str, &str, &str); 15] = [
     ("motd", "Server description", "Shown in the server list"),
     ("difficulty", "Difficulty", ""),
     ("gamemode", "Gamemode", "For new players"),
@@ -124,7 +125,8 @@ pub const COMMON: [(&str, &str, &str); 14] = [
     ("allow-flight", "Allow flight", "For mods that fly"),
     ("enable-command-block", "Command blocks", ""),
     ("online-mode", "Check accounts", "Keep this on"),
-    ("resource-pack", "Resource pack", "Link to a pack"),
+    ("resource-pack", "Resource pack", ""),
+    ("require-resource-pack", "Require the pack", "Kicks who declines it"),
 ];
 
 /// The control that changes a setting.
@@ -438,6 +440,7 @@ fn backup_menu(app: &mut App, file: &str) {
     let Some(backup) = app.snapshot.backups.iter().find(|backup| backup.file == file).cloned() else { return };
     let world = app.snapshot.active_world.clone();
     let mut lines = vec![format!("{} ({})", backup.time, size_text(backup.size))];
+    lines.extend(backup.reason.iter().map(|reason| format!("Made {reason}")));
     let mut entries = vec![];
     if app.snapshot.phase == Phase::Stopped {
         let load = Confirm::new(
@@ -490,6 +493,32 @@ fn change_keep(app: &mut App, step: isize) {
     app.send(command);
 }
 
+/// Opens the menu of the resource pack.
+fn pack_menu(app: &mut App, url: &str) {
+    let link = Link::parse(url);
+    let upload = Popup::Upload(UploadPopup::new(UploadKind::ResourcePack));
+    let typed = if link.is_some() { "" } else { url };
+    let enter = Input::popup("Resource pack", "The link to a .zip file on the internet", typed, InputKind::Property("resource-pack".into()));
+    let mut entries = vec![Entry::new("Upload a pack", Choice::Open(Box::new(upload)))];
+    let mut lines = vec![];
+    if let Some(link) = &link {
+        lines.push(format!("Players download the uploaded pack from {}, port {}.", link.address, link.port));
+        let hint = "The address that players join with, such as 192.168.1.20 or play.example.com";
+        let address = Input::popup("Address for the pack", hint, &link.address, InputKind::PackAddress);
+        entries.push(Entry::new("Change the address", Choice::Open(Box::new(address))));
+    } else if url.is_empty() {
+        lines.push("Everyone who joins is asked to download the pack.".into());
+    } else {
+        lines.push(format!("Players download the pack from {url}"));
+    }
+    entries.push(Entry::new("Use a link", Choice::Open(Box::new(enter))));
+    if !url.is_empty() {
+        let command = Command::SetProperty { key: "resource-pack".into(), value: String::new() };
+        entries.push(Entry::danger("Remove the pack", Choice::Send(command)));
+    }
+    app.popups.push(Popup::Menu(Menu { title: "Resource pack".into(), lines, entries, selected: 0 }));
+}
+
 /// Changes an option by one step, or opens a popup if its value has to be typed.
 fn change_property(app: &mut App, key: &str, step: isize) {
     let Some((_, value)) = app.snapshot.properties.iter_mut().find(|(name, _)| name == key) else { return };
@@ -498,6 +527,10 @@ fn change_property(app: &mut App, key: &str, step: isize) {
                     Players also get new, empty inventories.";
         let command = Command::SetProperty { key: key.into(), value: "false".into() };
         return app.popups.push(Popup::Confirm(Confirm::new("Check accounts", text, "Turn off", Choice::Send(command))));
+    }
+    if key == "resource-pack" {
+        let url = value.clone();
+        return if step == 0 { pack_menu(app, &url) };
     }
     let new = match control(key, value) {
         Control::Switch(on) => (!on).to_string(),

@@ -10,10 +10,12 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
+use super::completion::{self, Suggestions, Usages};
+use super::field::TextField;
 use super::popup::{Popup, Step};
 use super::tabs::{self, Act, Tab};
 use crate::client::Client;
-use crate::protocol::{Command, Phase, Request, Response, Snapshot, Tone};
+use crate::protocol::{Command, Phase, Request, Response, Snapshot, Tone, Usage};
 use crate::provisioner::Version;
 use crate::provisioner::cfgmaker::JarType;
 
@@ -21,6 +23,8 @@ use crate::provisioner::cfgmaker::JarType;
 const REFRESH: Duration = Duration::from_millis(400);
 /// How long a notification stays on screen.
 const TOAST_TIME: Duration = Duration::from_secs(6);
+/// How long to wait before asking for the same usage again.
+const USAGE_RETRY: Duration = Duration::from_secs(8);
 /// The maximum number of console lines that are kept.
 const KEPT_LINES: usize = 3000;
 
@@ -40,6 +44,8 @@ pub enum Message {
     Lost(String),
     /// The versions of a jar type, or why they are not available.
     Versions(JarType, Result<Vec<Version>, String>),
+    /// How a console command is used, or `None` if the server did not tell.
+    Usage(String, Option<Usage>),
     /// A command that was answered, with its outcome.
     Done(Command, Result<(), String>),
 }
@@ -59,13 +65,27 @@ pub struct Console {
     /// The server's output, oldest line first.
     pub lines: Vec<String>,
     /// The command that is being typed.
-    pub input: String,
+    pub input: TextField,
+    /// The suggestion that was inserted last, while Tab goes through the suggestions.
+    pub completion: Option<Completion>,
+    /// How the commands of the running server are used.
+    usages: Usages,
+    /// The command whose usage was requested last, and when.
+    asked: Option<(String, Instant)>,
     /// The number of lines that the view is scrolled up from the end.
     pub scroll: usize,
     /// The commands that were sent, oldest first.
     history: Vec<String>,
     /// The position in the history of the command that was brought back, if there is one.
     recalled: Option<usize>,
+}
+
+/// The suggestions that Tab goes through.
+pub struct Completion {
+    /// The suggestions for the text as it was before the first one was inserted.
+    pub suggestions: Suggestions,
+    /// The position of the inserted suggestion.
+    pub selected: usize,
 }
 
 /// A part of the screen that reacts to a click.
@@ -225,9 +245,46 @@ impl App {
         });
     }
 
+    /// Returns the suggestions for the command that is being typed.
+    pub fn suggestions(&self) -> Suggestions {
+        if self.console.input.is_empty() || self.snapshot.phase != Phase::Running {
+            return Suggestions::default();
+        }
+        let players: Vec<String> = self.snapshot.player_list.iter().map(|player| player.name.clone()).collect();
+        completion::suggest(self.console.input.before_cursor(), &self.console.usages, &players)
+    }
+
+    /// Requests the usage that is missing for suggestions, in the background.
+    fn fetch_usage(&mut self) {
+        if self.snapshot.phase != Phase::Running {
+            self.console.usages.clear();
+            self.console.asked = None;
+            return;
+        }
+        if self.tab != Tab::Console {
+            return;
+        }
+        let Some(command) = self.suggestions().missing else { return };
+        // A failed question is repeated after a while
+        let waits = |(asked, at): &(String, Instant)| *asked == command && at.elapsed() < USAGE_RETRY;
+        if self.console.asked.as_ref().is_some_and(waits) {
+            return;
+        }
+        self.console.asked = Some((command.clone(), Instant::now()));
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let usage = match Client::default().request(&Request::Usage { command: command.clone() }) {
+                Ok(Response::Usage(usage)) => Some(usage),
+                _ => None,
+            };
+            sender.send(Message::Usage(command, usage)).ok();
+        });
+    }
+
     /// Handles everything the threads reported since the last frame.
     pub fn receive_messages(&mut self) {
         self.tick += 1;
+        self.fetch_usage();
         self.interest.lock().unwrap_or_else(PoisonError::into_inner).diagnostics = self.tab == Tab::Diagnostics;
         while let Ok(message) = self.messages.try_recv() {
             self.on_message(message);
@@ -278,6 +335,11 @@ impl App {
             Message::Versions(jar_type, versions) => {
                 self.versions = Some((jar_type, versions));
                 popup_step(self, |popup, app| popup.on_versions(app));
+            }
+            Message::Usage(command, usage) => {
+                if let Some(usage) = usage {
+                    self.console.usages.insert(command, usage);
+                }
             }
             Message::Done(command, result) => {
                 self.working = self.working.saturating_sub(1);
@@ -343,7 +405,10 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') => self.quit = true,
-                KeyCode::Char('u') if self.popups.is_empty() && self.tab == Tab::Console => self.console.input.clear(),
+                KeyCode::Char('u') if self.popups.is_empty() && self.tab == Tab::Console => {
+                    self.console.input = TextField::default();
+                    self.console.completion = None;
+                }
                 _ => {}
             }
             return;
@@ -352,6 +417,9 @@ impl App {
             return popup_step(self, |popup, app| popup.on_key(app, key.code));
         }
         match key.code {
+            KeyCode::Tab | KeyCode::BackTab if self.tab == Tab::Console && !self.console.input.is_empty() => {
+                self.complete(if key.code == KeyCode::Tab { 1 } else { -1 });
+            }
             KeyCode::Tab => self.open_tab(self.tab.next(1)),
             KeyCode::BackTab => self.open_tab(self.tab.next(-1)),
             code if self.tab == Tab::Console => self.on_console_key(code),
@@ -385,20 +453,51 @@ impl App {
         }
     }
 
+    /// Inserts a suggestion for the word at the cursor, or replaces it with the one `step` places
+    /// further.
+    fn complete(&mut self, step: isize) {
+        let (word, new, only) = match &mut self.console.completion {
+            Some(completion) => {
+                let words = &completion.suggestions.words;
+                let old = completion.selected;
+                completion.selected = (old as isize + step).rem_euclid(words.len() as isize) as usize;
+                (words[old].word.clone(), words[completion.selected].word.clone(), false)
+            }
+            None => {
+                let suggestions = self.suggestions();
+                let count = suggestions.words.len();
+                if count == 0 {
+                    return;
+                }
+                let selected = if step < 0 { count - 1 } else { 0 };
+                let word = completion::current_word(self.console.input.before_cursor());
+                let word = if self.console.input.before_cursor() == word { word.trim_start_matches('/') } else { word };
+                let (word, new) = (word.to_string(), suggestions.words[selected].word.clone());
+                self.console.completion = (count > 1).then_some(Completion { suggestions, selected });
+                (word, new, count == 1)
+            }
+        };
+        self.console.input.replace_before_cursor(word.chars().count(), &new);
+        // The next word can follow right away if there is nothing else to choose from
+        if only && self.console.input.before_cursor() == self.console.input.value() {
+            self.console.input.on_key(KeyCode::Char(' '));
+        }
+    }
+
     /// Handles a key press in the Console tab.
     fn on_console_key(&mut self, key: KeyCode) {
         let console = &mut self.console;
+        if !matches!(key, KeyCode::PageUp | KeyCode::PageDown) {
+            console.completion = None;
+        }
         let recall = |console: &mut Console, index: Option<usize>| {
             console.recalled = index;
-            console.input = index.and_then(|index| console.history.get(index)).cloned().unwrap_or_default();
+            console.input = TextField::new(index.and_then(|index| console.history.get(index)).cloned().unwrap_or_default());
         };
         match key {
-            KeyCode::Char(character) if console.input.chars().count() < 500 => console.input.push(character),
-            KeyCode::Backspace => {
-                console.input.pop();
-            }
+            KeyCode::Char(_) if console.input.len() >= 500 => {}
             KeyCode::Esc => {
-                console.input.clear();
+                console.input = TextField::default();
                 console.scroll = 0;
             }
             KeyCode::Up if !console.history.is_empty() => {
@@ -411,10 +510,13 @@ impl App {
             }
             KeyCode::PageUp => console.scroll = (console.scroll + 10).min(console.lines.len()),
             KeyCode::PageDown => console.scroll = console.scroll.saturating_sub(10),
-            KeyCode::Home => console.scroll = console.lines.len(),
-            KeyCode::End => console.scroll = 0,
-            KeyCode::Enter if !console.input.trim().is_empty() => {
-                let command = std::mem::take(&mut console.input);
+            KeyCode::Home if console.input.is_empty() => console.scroll = console.lines.len(),
+            KeyCode::End => {
+                console.scroll = 0;
+                console.input.on_key(key);
+            }
+            KeyCode::Enter if !console.input.value().trim().is_empty() => {
+                let command = std::mem::take(&mut console.input).value().to_string();
                 if console.history.last() != Some(&command) {
                     console.history.push(command.clone());
                 }
@@ -422,7 +524,9 @@ impl App {
                 console.scroll = 0;
                 self.send(Command::Console(command));
             }
-            _ => {}
+            _ => {
+                console.input.on_key(key);
+            }
         }
     }
 

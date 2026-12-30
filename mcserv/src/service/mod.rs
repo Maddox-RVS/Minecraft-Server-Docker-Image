@@ -7,6 +7,7 @@ mod commands;
 mod jobs;
 mod monitor;
 mod transfer;
+mod usage;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
@@ -21,12 +22,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use crate::protocol::{Activity, Job, Phase, Request, Response, Review, Snapshot, Tone};
+use crate::protocol::{Activity, Job, Phase, Request, Response, Review, Snapshot, Tone, Usage};
 use crate::provisioner::cfgmaker::{self, Config, JarType};
 use crate::provisioner::jarfinder::JarVersion;
 use crate::provisioner::{self, Version};
 use crate::server::log::{LogBuffer, LogFollower};
-use crate::server::{backups_dir, server_dir, session, socket_path, staging_dir, state_dir, worlds_dir, write_file};
+use crate::server::{backups_dir, pack, server_dir, session, socket_path, staging_dir, state_dir, worlds_dir, write_file};
 use crate::worlds::{archive, backups, import};
 
 /// The number of activity entries that are kept.
@@ -102,6 +103,11 @@ struct State {
     /// Whether Paper's watchdog reported that the server hangs.
     hung: bool,
 
+    /// How commands are used, as the running server described them.
+    usages: HashMap<String, Usage>,
+    /// The server's answer to the question about a command that was asked last.
+    answer: Option<usage::Answer>,
+
     /// The upload that passed the last check.
     checked: Option<Checked>,
     /// The outcome of the last check.
@@ -125,6 +131,8 @@ enum Checked {
     World(import::Checked, PathBuf),
     /// The path of an uploaded plugin or mod.
     Addon(PathBuf),
+    /// The path of an uploaded resource pack.
+    ResourcePack(PathBuf),
 }
 
 /// Runs the service until the container stops.
@@ -154,6 +162,9 @@ pub fn run() -> Result<()> {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
 
     monitor::spawn(&service);
+    if let Err(error) = pack::serve() {
+        service.say(Tone::Bad, format!("{error:#}"));
+    }
     let clients = service.clone();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -315,6 +326,10 @@ impl Service {
             }
             Request::Versions { jar_type } => match self.versions(jar_type) {
                 Ok(versions) => Response::Versions(versions),
+                Err(error) => Response::Error(format!("{error:#}")),
+            },
+            Request::Usage { command } => match self.usage(&command) {
+                Ok(usage) => Response::Usage(usage),
                 Err(error) => Response::Error(format!("{error:#}")),
             },
             Request::Do(_) if self.is_stopping() => Response::Error("the container is stopping".into()),

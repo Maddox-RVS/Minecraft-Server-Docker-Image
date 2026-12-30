@@ -119,10 +119,10 @@ const LETTERS: [(char, [&str; 5]); 6] = [
     ('V', ["#...#", "#...#", "#...#", ".#.#.", "..#.."]),
 ];
 
-/// Draws a strip of dirt with grass on top, the title and a phrase.
+/// Draws a strip of dirt with grass on top, and the title.
 ///
 /// The title is drawn as large pixels if the area has at least 6 rows.
-pub fn header(buffer: &mut Buffer, area: Rect, splash: &str) {
+pub fn header(buffer: &mut Buffer, area: Rect) {
     let large = area.height >= 6;
     let logo = if large { logo_pixels("MCSERV") } else { vec![] };
     let (logo_x, logo_y) = (3, 5);
@@ -145,15 +145,8 @@ pub fn header(buffer: &mut Buffer, area: Rect, splash: &str) {
         }
     }
 
-    let y = area.y + area.height / 2;
-    if large {
-        let logo_end = area.x + 36;
-        if area.right() > logo_end + splash.chars().count() as u16 + 3 {
-            text(buffer, logo_end + 2, y + 1, area.width, splash, SPLASH, true);
-        }
-    } else {
-        text(buffer, area.x + 2, y, area.width, "MCSERV", Color::Rgb(255, 255, 255), true);
-        text(buffer, area.x + 11, y, area.width.saturating_sub(12), splash, SPLASH, false);
+    if !large {
+        text(buffer, area.x + 2, area.y + area.height / 2, area.width, "MCSERV", Color::Rgb(255, 255, 255), true);
     }
 }
 

@@ -15,6 +15,8 @@ use super::widgets::*;
 use crate::addons;
 use crate::protocol::{Phase, Tone};
 use crate::provisioner::cfgmaker::JarType;
+use crate::server::log::clean;
+use crate::server::pack::Link;
 use crate::server::players::List;
 use crate::worlds::WorldState;
 use crate::worlds::archive::{RESERVED_SPACE, size_text};
@@ -23,15 +25,6 @@ use crate::worlds::archive::{RESERVED_SPACE, size_text};
 const MIN_WIDTH: u16 = 64;
 /// The minimum number of rows the TUI needs.
 const MIN_HEIGHT: u16 = 20;
-/// The phrases that can appear next to the title.
-const SPLASHES: [&str; 6] = [
-    "Freshly mined!",
-    "Creeper-proof console!",
-    "Now 100% more blocky!",
-    "Never dig straight down!",
-    "Smelted with Rust!",
-    "Punch trees, not servers!",
-];
 
 /// Draws the whole screen and records its clickable areas in [`App::targets`].
 pub fn draw(app: &mut App, frame: &mut Frame) {
@@ -52,7 +45,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let [header_area, body, footer] =
         Layout::vertical([Constraint::Length(if roomy { 6 } else { 3 }), Constraint::Min(0), Constraint::Length(1)])
             .areas(area);
-    header(buffer, header_area, SPLASHES[std::process::id() as usize % SPLASHES.len()]);
+    header(buffer, header_area);
 
     let [sidebar, main] = Layout::horizontal([Constraint::Length(17), Constraint::Min(0)]).areas(body);
     draw_sidebar(app, buffer, sidebar);
@@ -134,6 +127,9 @@ fn draw_footer(app: &App, buffer: &mut Buffer, area: Rect) {
     fill(buffer, area, PANEL_DARK);
     let keys: &[(&str, &str)] = match (app.popups.last(), app.tab) {
         (Some(popup), _) => popup.keys(),
+        (_, Tab::Console) if !app.console.input.is_empty() => {
+            &[("Enter", "send"), ("Tab", "complete"), ("◀ ▶", "cursor"), ("Esc", "clear"), ("▲ ▼", "history")]
+        }
         (_, Tab::Console) => &[("Enter", "send"), ("▲ ▼", "history"), ("PgUp PgDn", "scroll"), ("Tab", "next tab"), ("Ctrl+C", "disconnect")],
         (_, Tab::Diagnostics) => &[("Tab", "next tab"), ("Q", "disconnect")],
         _ => &[("Tab", "next tab"), ("▲ ▼", "move"), ("Enter", "select"), ("Q", "disconnect")],
@@ -260,7 +256,7 @@ fn draw_server(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
 
     let inner = panel(buffer, version, "Version");
     if app.snapshot.restart_needed {
-        text_right(buffer, version.right() - 2, version.y, " Restart to apply ", SPLASH, true);
+        text_right(buffer, version.right() - 2, version.y, " Restart to apply ", NOTICE, true);
     }
     let lines = [Line::Item(Act::JarType), Line::Item(Act::Version)];
     draw_list(app, buffer, row_area(inner), &lines, |app, buffer, line, act, focused| {
@@ -435,7 +431,7 @@ fn draw_console(app: &App, buffer: &mut Buffer, area: Rect) {
         text(buffer, inner.x, inner.y + row as u16, inner.width, line, *color, false);
     }
     if scroll > 0 {
-        text_right(buffer, output.right() - 2, output.y, " End to see the newest ", SPLASH, true);
+        text_right(buffer, output.right() - 2, output.y, " End to see the newest ", NOTICE, true);
     }
 
     raised(buffer, input, PANEL_SURFACE);
@@ -445,13 +441,52 @@ fn draw_console(app: &App, buffer: &mut Buffer, area: Rect) {
         text(buffer, line.x + 1, line.y, line.width - 2, "Start the server to type commands", FAINT, false);
         return;
     }
-    let room = usize::from(line.width).saturating_sub(5);
-    let hidden = console.input.chars().count().saturating_sub(room);
-    let shown: String = console.input.chars().skip(hidden).collect();
-    let x = text(buffer, line.x + 1, line.y, 2, "> ", GRASS_LIGHT, true);
-    let x = text(buffer, x, line.y, line.width - 3, &format!("{shown}█"), TEXT, false);
+    text(buffer, line.x + 1, line.y, 1, ">", GRASS_LIGHT, true);
+    console.input.draw(buffer, Rect::new(line.x + 2, line.y, line.width - 2, 1), true);
     if console.input.is_empty() {
-        text(buffer, x + 1, line.y, 30, "Type a command", FAINT, false);
+        text(buffer, line.x + 5, line.y, 30, "Type a command", FAINT, false);
+    }
+    draw_suggestions(app, buffer, output);
+}
+
+/// Draws the suggestions for the typed command over the bottom of an area.
+fn draw_suggestions(app: &App, buffer: &mut Buffer, area: Rect) {
+    const ROWS: usize = 8;
+    let current;
+    let (suggestions, selected) = match &app.console.completion {
+        Some(completion) => (&completion.suggestions, Some(completion.selected)),
+        None => {
+            current = app.suggestions();
+            (&current, None)
+        }
+    };
+    let (words, values) = (&suggestions.words, &suggestions.values);
+    if words.is_empty() && values.is_empty() {
+        return;
+    }
+    let rows = words.len().min(ROWS).min(usize::from(area.height).saturating_sub(5));
+    let list = Rect::new(area.x, area.bottom().saturating_sub((rows + usize::from(!values.is_empty())) as u16 + 2), area.width, 0);
+    let list = Rect { height: area.bottom() - list.y, ..list };
+    let inner = panel(buffer, list, "Suggestions");
+    if words.len() > 1 {
+        text_right(buffer, list.right() - 2, list.y, &format!(" Tab for the next of {} ", words.len()), MUTED, false);
+    }
+    let first = selected.map_or(0, |selected| (selected + 1).saturating_sub(rows));
+    let widest = words.iter().skip(first).take(rows).map(|suggestion| suggestion.word.chars().count()).max().unwrap_or(0);
+    let column = (widest as u16 + 2).min(inner.width / 2);
+    for (row, (index, suggestion)) in words.iter().enumerate().skip(first).take(rows).enumerate() {
+        let line = Rect::new(inner.x - 2, inner.y + row as u16, inner.width + 4, 1);
+        let focused = selected == Some(index);
+        if focused {
+            fill(buffer, line, ROW_SELECTED);
+            text(buffer, line.x, line.y, 1, "▌", GRASS_LIGHT, false);
+        }
+        text(buffer, inner.x, line.y, column - 1, &suggestion.word, if focused { TEXT } else { DIAMOND }, focused);
+        text(buffer, inner.x + column, line.y, inner.width.saturating_sub(column + 1), &suggestion.hint, FAINT, false);
+    }
+    scrollbar(buffer, Rect::new(inner.x, inner.y, inner.width + 2, rows as u16), first, words.len());
+    if !values.is_empty() {
+        text(buffer, inner.x, inner.y + rows as u16, inner.width, &values.join("  or  "), MUTED, false);
     }
 }
 
@@ -468,26 +503,6 @@ fn log_color(line: &str, normal: Color) -> Color {
 /// Returns a log line without its time and source, if it is an ordinary message.
 fn short_log(line: &str) -> &str {
     line.split_once("INFO]: ").or_else(|| line.split_once("[INFO] ")).map_or(line, |(_, message)| message)
-}
-
-/// Removes terminal colors, Minecraft's color codes and control characters.
-fn clean(line: &str) -> String {
-    let mut text = String::new();
-    let mut characters = line.chars().peekable();
-    while let Some(character) = characters.next() {
-        match character {
-            '\x1b' if characters.next_if_eq(&'[').is_some() => {
-                while characters.next().is_some_and(|character| !character.is_ascii_alphabetic()) {}
-            }
-            '§' => {
-                characters.next();
-            }
-            '\t' => text += "  ",
-            _ if character.is_control() => {}
-            _ => text.push(character),
-        }
-    }
-    text
 }
 
 // ---- Players ----
@@ -557,7 +572,7 @@ fn draw_worlds(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
 
     let inner = panel(buffer, list, "Worlds");
     if app.snapshot.restart_needed {
-        text_right(buffer, list.right() - 2, list.y, " Restart to apply ", SPLASH, true);
+        text_right(buffer, list.right() - 2, list.y, " Restart to apply ", NOTICE, true);
     }
     let lines: Vec<Line> = app.snapshot.worlds.iter().map(|world| Line::Item(Act::World(world.name.clone()))).collect();
     draw_list(app, buffer, row_area(inner), &lines, |app, buffer, line, act, focused| {
@@ -662,9 +677,10 @@ fn draw_backups(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
         let Some(backup) = app.snapshot.backups.iter().find(|backup| backup.file == *file) else { return };
         let color = if focused { TEXT } else { MUTED };
         text(buffer, line.x + 2, line.y, 28, &backup.time, color, focused);
+        let size = size_text(backup.size);
         let details = match &backup.reason {
-            Some(reason) => format!("{reason} · {}", size_text(backup.size)),
-            None => size_text(backup.size),
+            Some(reason) if reason.len() + size.len() + 37 <= usize::from(line.width) => format!("{reason} · {size}"),
+            _ => size,
         };
         text_right(buffer, line.right() - 2, line.y, &details, FAINT, false);
     });
@@ -689,7 +705,7 @@ fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     item_button(app, buffer, top, button, GREEN_SURFACE, Act::UploadAddon);
     let inner = panel(buffer, list, title);
     if app.snapshot.restart_needed {
-        text_right(buffer, list.right() - 2, list.y, " Restart to apply ", SPLASH, true);
+        text_right(buffer, list.right() - 2, list.y, " Restart to apply ", NOTICE, true);
     }
     if app.snapshot.addons.is_empty() {
         text(buffer, inner.x, inner.y, inner.width, &format!("No {folder} yet"), FAINT, false);
@@ -711,7 +727,7 @@ fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
 fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
     let inner = panel(buffer, area, "Settings");
     if app.snapshot.restart_needed {
-        text_right(buffer, area.right() - 2, area.y, " Restart to apply ", SPLASH, true);
+        text_right(buffer, area.right() - 2, area.y, " Restart to apply ", NOTICE, true);
     }
     let (common, advanced) = tabs::settings(app);
     let item = |(key, _): &(String, String)| Line::Item(Act::Property(key.clone()));
@@ -742,6 +758,13 @@ fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
             Control::Switch(on) => toggle(buffer, x, line.y, on),
             Control::Choice(choices, index) => chooser(buffer, x, line.y, choices[index], focused),
             Control::Number(number) => chooser(buffer, x, line.y, &number.to_string(), focused),
+            Control::Text if value.is_empty() && key == "resource-pack" => {
+                text(buffer, x, line.y, room, if focused { "None, Enter to add one" } else { "None" }, FAINT, false);
+            }
+            Control::Text if key == "resource-pack" && Link::parse(value).is_some() => {
+                let address = Link::parse(value).map(|link| link.address).unwrap_or_default();
+                text(buffer, x, line.y, room, &format!("Uploaded, from {address}"), TEXT, focused);
+            }
             Control::Text if value.is_empty() => {
                 text(buffer, x, line.y, room, "empty", FAINT, false);
             }
@@ -1159,6 +1182,77 @@ mod tests {
         assert!(screen.contains("99.1") && screen.contains("99.0") && !screen.contains("99.2"));
         press(&mut app, &[KeyCode::Enter]);
         assert!(matches!(&app.last_sent, Some(Command::SetVersion(version)) if version == "99.1"));
+    }
+
+    #[test]
+    fn text_popups_have_a_cursor_and_two_buttons() {
+        let open = || {
+            let mut app = app();
+            tabs::act(&mut app, Act::Property("motd".into()), 0);
+            app
+        };
+        let mut app = open();
+        assert!(render(&mut app, 64, 20).contains("Esc cancel"));
+        press(&mut app, &[KeyCode::Left, KeyCode::Char('!'), KeyCode::Tab]);
+        assert!(render(&mut app, 64, 20).contains("▶ Save ◀"));
+        app.on_paste("ignored"); // the field is not focused
+        press(&mut app, &[KeyCode::Left]);
+        assert!(render(&mut app, 64, 20).contains("▶ Cancel ◀"));
+        press(&mut app, &[KeyCode::Right, KeyCode::Enter]);
+        assert_eq!(app.last_sent, Some(Command::SetProperty { key: "motd".into(), value: "§aH!i".into() }));
+
+        let mut app = open();
+        press(&mut app, &[KeyCode::Down, KeyCode::Right, KeyCode::Enter]);
+        assert!(app.popups.is_empty() && app.last_sent.is_none());
+
+        // The form for a world has the same buttons below its rows
+        tabs::act(&mut app, Act::NewWorld, 0);
+        press(&mut app, &[KeyCode::Up, KeyCode::Left]);
+        assert!(render(&mut app, 80, 24).contains("▶ Cancel ◀"));
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(app.popups.is_empty() && app.last_sent.is_none());
+    }
+
+    #[test]
+    fn tab_completes_commands() {
+        let mut app = app();
+        app.tab = Tab::Console;
+        let usage = |lines: &[&str]| Some(crate::protocol::Usage { lines: lines.iter().map(|line| line.to_string()).collect(), nested: true });
+        app.on_message(Message::Usage(String::new(), usage(&["time (add|set)", "title <targets>", "stop"])));
+        app.on_message(Message::Usage("time".into(), usage(&["add <time>", "set (day|noon)"])));
+        app.on_paste("ti");
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("(add|set)") && screen.contains("<targets>"), "{screen}");
+        press(&mut app, &[KeyCode::Tab]);
+        assert_eq!(app.console.input.value(), "time");
+        press(&mut app, &[KeyCode::Tab]);
+        assert_eq!(app.console.input.value(), "title");
+        press(&mut app, &[KeyCode::Tab, KeyCode::Char(' '), KeyCode::Char('s'), KeyCode::Tab]);
+        assert_eq!(app.console.input.value(), "time set ");
+        assert_eq!(app.tab, Tab::Console);
+        press(&mut app, &[KeyCode::Home, KeyCode::Char('/'), KeyCode::Enter]);
+        assert_eq!(app.last_sent, Some(Command::Console("/time set ".into())));
+        press(&mut app, &[KeyCode::Tab]); // without text, it opens the next tab
+        assert_eq!(app.tab, Tab::Players);
+    }
+
+    #[test]
+    fn resource_packs_have_a_menu() {
+        let mut app = app();
+        app.tab = Tab::Settings;
+        let url = format!("http://play.example.com:25566/{}.zip", "a".repeat(40));
+        app.snapshot.properties.push(("resource-pack".into(), url));
+        assert!(render(&mut app, 80, 24).contains("Uploaded, from play.example.com"));
+        tabs::act(&mut app, Act::Property("resource-pack".into()), 0);
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("Upload a pack") && screen.contains("Remove the pack"), "{screen}");
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter, KeyCode::Home]);
+        app.on_paste("http://");
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(render(&mut app, 80, 24).contains("without http://") && app.last_sent.is_none());
+        press(&mut app, &[KeyCode::Backspace; 7]);
+        press(&mut app, &[KeyCode::Enter]);
+        assert_eq!(app.last_sent, Some(Command::SetPackAddress("play.example.com".into())));
     }
 
     #[test]

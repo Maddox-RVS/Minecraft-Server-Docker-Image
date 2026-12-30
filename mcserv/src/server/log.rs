@@ -19,6 +19,26 @@ pub fn path(server_dir: &Path, released: &str) -> PathBuf {
     server_dir.join(if released < NEW_LOG { ERROR_LOG } else { "logs/latest.log" })
 }
 
+/// Removes terminal colors, Minecraft's color codes and control characters.
+pub fn clean(line: &str) -> String {
+    let mut text = String::new();
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\x1b' if characters.next_if_eq(&'[').is_some() => {
+                while characters.next().is_some_and(|character| !character.is_ascii_alphabetic()) {}
+            }
+            '§' => {
+                characters.next();
+            }
+            '\t' => text += "  ",
+            _ if character.is_control() => {}
+            _ => text.push(character),
+        }
+    }
+    text
+}
+
 /// The maximum number of lines in a [`LogBuffer`].
 const KEPT_LINES: usize = 3000;
 

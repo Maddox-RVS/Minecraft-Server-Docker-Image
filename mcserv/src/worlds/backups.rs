@@ -15,10 +15,14 @@ use super::archive;
 use super::import;
 use crate::server::backups_dir;
 
-/// The format of the time in a backup's file name.
-const TIME_FORMAT: &str = "%Y-%m-%d_%H-%M-%S";
+/// The format of the time in a backup's file name, which includes milliseconds.
+const TIME_FORMAT: &str = "%Y-%m-%d_%H-%M-%S-%3f";
 /// The length of a time in [`TIME_FORMAT`].
-const TIME_LENGTH: usize = 19;
+const TIME_LENGTH: usize = 23;
+/// The format of the time in names without milliseconds, which are accepted as well.
+const SHORT_FORMAT: &str = "%Y-%m-%d_%H-%M-%S";
+/// The length of a time in [`SHORT_FORMAT`].
+const SHORT_LENGTH: usize = 19;
 /// The number of safety copies to keep per world, in addition to the normal backups.
 const KEPT_COPIES: usize = 3;
 
@@ -48,7 +52,8 @@ pub fn list(world: &str) -> Vec<Backup> {
             Some(Backup { file, time, reason, size: entry.metadata().ok()?.len() })
         })
         .collect();
-    backups.sort_by(|a, b| b.file.cmp(&a.file));
+    let time = |backup: &Backup| split_time(&backup.file).map(|(time, ..)| time);
+    backups.sort_by_cached_key(|backup| std::cmp::Reverse((time(backup), backup.file.clone())));
     backups
 }
 
@@ -56,13 +61,24 @@ pub fn list(world: &str) -> Vec<Backup> {
 ///
 /// Returns `None` for files that are not backups.
 fn parse_name(file: &str) -> Option<(String, Option<String>)> {
-    let name = file.strip_suffix(".zip")?;
-    let time = DateTime::strptime(TIME_FORMAT, name.get(..TIME_LENGTH)?).ok()?;
-    let reason = match &name[TIME_LENGTH..] {
+    let (time, has_milliseconds, rest) = split_time(file.strip_suffix(".zip")?)?;
+    let shown = if has_milliseconds { "%b %-d %Y, %-I:%M:%S.%3f %p" } else { "%b %-d %Y, %-I:%M:%S %p" };
+    let reason = match rest {
         "" => None,
         reason => Some(reason.strip_prefix('_')?.replace('-', " ")),
     };
-    Some((time.strftime("%a %b %-d %Y, %-I:%M %p").to_string(), reason))
+    Some((time.strftime(shown).to_string(), reason))
+}
+
+/// Splits the time off the start of a backup's name.
+///
+/// Returns the time, whether it includes milliseconds, and the rest of the name.
+fn split_time(name: &str) -> Option<(DateTime, bool, &str)> {
+    let read = |format, length| Some((DateTime::strptime(format, name.get(..length)?).ok()?, &name[length..]));
+    match read(TIME_FORMAT, TIME_LENGTH) {
+        Some((time, rest)) => Some((time, true, rest)),
+        None => read(SHORT_FORMAT, SHORT_LENGTH).map(|(time, rest)| (time, false, rest)),
+    }
 }
 
 /// Returns the path of a backup.
@@ -91,11 +107,11 @@ pub fn new_path(world: &str, reason: Option<&str>) -> Result<PathBuf> {
 
 /// Returns the time for the name of a new backup.
 ///
-/// This is `now`, or one second after the newest backup if that is later. Sorting by name then
+/// This is `now`, or one millisecond after the newest backup if that is later. Sorting by time then
 /// always matches the order in which backups were made.
 fn next_time(now: DateTime, backups: &[Backup]) -> DateTime {
-    let newest = backups.first().and_then(|backup| DateTime::strptime(TIME_FORMAT, backup.file.get(..TIME_LENGTH)?).ok());
-    let after = newest.and_then(|newest| newest.checked_add(jiff::Span::new().seconds(1)).ok());
+    let newest = backups.first().and_then(|backup| split_time(&backup.file));
+    let after = newest.and_then(|(newest, ..)| newest.checked_add(jiff::Span::new().milliseconds(1)).ok());
     after.map_or(now, |after| after.max(now))
 }
 
@@ -183,20 +199,24 @@ mod tests {
 
     #[test]
     fn new_backups_sort_last_even_if_the_clock_went_back() {
-        let time = |text: &str| DateTime::strptime(TIME_FORMAT, text).unwrap();
+        let time = |text: &str| split_time(text).unwrap().0;
         let backup = |file: &str| Backup { file: file.into(), time: String::new(), size: 0, reason: None };
-        let existing = [backup("2026-11-01_01-45-00_before-loading.zip"), backup("2026-10-31_10-00-00.zip")];
-        assert_eq!(next_time(time("2026-11-01_01-30-00"), &existing), time("2026-11-01_01-45-01"));
+        let existing = [backup("2026-11-01_01-45-00-999_before-loading.zip"), backup("2026-10-31_10-00-00.zip")];
+        assert_eq!(next_time(time("2026-11-01_01-30-00"), &existing), time("2026-11-01_01-45-01-000"));
         assert_eq!(next_time(time("2026-11-01_02-00-00"), &existing), time("2026-11-01_02-00-00"));
         assert_eq!(next_time(time("2026-11-01_01-30-00"), &[]), time("2026-11-01_01-30-00"));
     }
 
     #[test]
     fn names_hold_the_time_and_reason() {
-        let (time, reason) = parse_name("2026-12-29_20-55-01.zip").unwrap();
-        assert_eq!((time.as_str(), reason), ("Tue Dec 29 2026, 8:55 PM", None));
+        let (time, reason) = parse_name("2026-12-29_20-55-01-042.zip").unwrap();
+        assert_eq!((time.as_str(), reason), ("Dec 29 2026, 8:55:01.042 PM", None));
+        assert_eq!(parse_name("2026-12-29_20-55-01.zip").unwrap().0, "Dec 29 2026, 8:55:01 PM");
+        assert_eq!(parse_name("2026-12-29_20-55-01-042_before-loading.zip").unwrap().1.as_deref(), Some("before loading"));
+        let moment = split_time("2026-12-29_20-55-01-042").unwrap().0;
+        assert_eq!(moment.strftime(TIME_FORMAT).to_string(), "2026-12-29_20-55-01-042");
         assert_eq!(parse_name("2026-12-29_20-55-01_before-loading.zip").unwrap().1.as_deref(), Some("before loading"));
-        for other in ["notes.txt", "2026-12-29.zip", "2026-13-29_20-55-01.zip", "2026-12-29_20-55-01.zip.part", "é2026-12-29_20-55-0.zip"] {
+        for other in ["notes.txt", "2026-12-29.zip", "2026-13-29_20-55-01.zip", "2026-12-29_20-55-01.zip.part", "2026-12-29_20-55-01-04.zip", "é2026-12-29_20-55-0.zip"] {
             assert_eq!(parse_name(other), None, "{other}");
         }
     }

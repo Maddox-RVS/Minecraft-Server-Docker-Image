@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use jiff::tz::TimeZone;
 
 use super::commands::{FIRST_PROPERTIES, HIDDEN_PROPERTIES};
-use super::jobs::{Needs, container_memory, java_memory, mark_played, was_played};
+use super::jobs::{Needs, container_memory, java_memory, mark_played, pack_port, was_played};
 use super::{Service, State};
 use crate::addons;
 use crate::protocol::{Phase, Tone};
@@ -138,6 +138,11 @@ fn handle_line(state: &mut State, line: &str) -> bool {
         if online {
             state.online.push(name.into());
         }
+    }
+    if let Some(answer) = &mut state.answer
+        && answer.take(message.unwrap_or(line))
+    {
+        return true;
     }
     let speed = parse_speed(message.unwrap_or(line));
     if let Some(speed) = &speed {
@@ -395,7 +400,9 @@ pub fn refresh(service: &Service) {
     // Until the server has written its own list, the file only has the options set by mcserv
     if written.len() < 15 {
         for (key, value) in FIRST_PROPERTIES {
-            if properties::get(&settings, key).is_none() {
+            // 1.7 introduced resource packs
+            let known = key != "resource-pack" || released.as_str() >= "2013-10-22";
+            if known && properties::get(&settings, key).is_none() {
                 settings.push((key.into(), value.into()));
             }
         }
@@ -432,6 +439,7 @@ pub fn refresh(service: &Service) {
     snapshot.uptime = session::uptime().unwrap_or_default().as_secs();
     snapshot.minecraft_port = port("MINECRAFT_PORT", "25565");
     snapshot.ssh_port = port("SSH_PORT", "2200");
+    snapshot.pack_port = pack_port();
     snapshot.memory_limit = memory_limit;
     snapshot.java_memory = java_memory(memory_limit);
     snapshot.player_list = player_list;

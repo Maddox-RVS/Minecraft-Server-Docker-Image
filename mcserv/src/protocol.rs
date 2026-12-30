@@ -35,8 +35,22 @@ pub enum Request {
         /// The jar type to list versions for.
         jar_type: JarType,
     },
+    /// Asks the Minecraft server how a console command is used.
+    Usage {
+        /// The start of the command, or an empty string for a list of all commands.
+        command: String,
+    },
     /// Asks the service to carry out a command.
     Do(Command),
+}
+
+/// How a console command can be continued, in the notation of Minecraft's `help` command.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    /// The possible continuations, such as `add <time>` for the command `time`.
+    pub lines: Vec<String>,
+    /// Whether the server can also describe the parts of a command.
+    pub nested: bool,
 }
 
 /// The service's answer to a [`Request`].
@@ -53,6 +67,8 @@ pub enum Response {
     },
     /// The answer to [`Request::Versions`].
     Versions(Vec<Version>),
+    /// The answer to [`Request::Usage`].
+    Usage(Usage),
     /// The command was accepted.
     ///
     /// Work that takes longer continues in the background and is reported through
@@ -150,8 +166,11 @@ pub enum Command {
     },
     /// Imports the checked upload.
     ///
-    /// The text is the name for an imported world. It is ignored for an add-on.
+    /// The text is the name for an imported world, or the address from which players download a
+    /// resource pack. It is ignored for an add-on.
     Import(String),
+    /// Changes the address in the link to the uploaded resource pack.
+    SetPackAddress(String),
     /// Discards the outcome of the last check and keeps the upload.
     CancelImport,
     /// Deletes an upload.
@@ -174,6 +193,8 @@ pub enum UploadKind {
     World,
     /// A plugin or a mod, as a jar file.
     Addon,
+    /// A resource pack, as a zip file.
+    ResourcePack,
 }
 
 /// The state of the Minecraft server.
@@ -243,7 +264,8 @@ pub struct Review {
     pub kind: UploadKind,
     /// The name of the upload.
     pub upload: String,
-    /// The suggested name for a world, or the name and version of an add-on.
+    /// The suggested name for a world, the name and version of an add-on, or the suggested address
+    /// for a resource pack.
     pub name: String,
     /// Remarks to show before the import.
     pub notes: Vec<String>,
@@ -266,6 +288,8 @@ pub struct Snapshot {
     pub minecraft_port: String,
     /// The port on the host that leads to SSH and SFTP.
     pub ssh_port: String,
+    /// The port on the host from which players download an uploaded resource pack.
+    pub pack_port: String,
     /// The memory that the whole container can use, in bytes.
     pub memory_limit: u64,
     /// The maximum heap size of Java, in bytes.
