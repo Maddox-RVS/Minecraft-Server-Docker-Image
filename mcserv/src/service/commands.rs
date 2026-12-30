@@ -67,15 +67,15 @@ impl Service {
             Command::Stop => self.begin_stop(),
             Command::Kill => self.kill(),
             Command::Restart { accept_risk } => self.begin_restart(accept_risk),
-            Command::SetJarType(jar_type) => self.set_jar_type(jar_type),
-            Command::SetVersion(version) => {
+            Command::SetJarType { jar_type, clear_addons } => self.set_jar_type(jar_type, clear_addons),
+            Command::SetVersion { version, clear_addons } => {
                 // Another login can have selected another jar type in the meantime
                 let jar_type = self.jar_type()?;
                 ensure!(
                     self.versions(jar_type)?.iter().any(|offered| offered.id == version),
                     "{jar_type} has no version {version}"
                 );
-                self.change_config(|config| config.server.version = version)
+                self.switch(jar_type, version, clear_addons)
             }
             Command::ShowSnapshots { jar_type, shown } => {
                 self.change_config(|config| config.snapshots.set(jar_type, shown))
@@ -137,6 +137,7 @@ impl Service {
                 ensure!(!session::is_running(), "stop the server first");
                 addons::set_enabled(self.jar_type()?, &file, enabled)
             }
+            Command::InstallAddons(releases) => self.begin_install(releases),
             Command::DeleteAddon(file) => {
                 addons::delete(self.jar_type()?, &file)?;
                 self.note_change();
@@ -175,21 +176,44 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// Returns an error if the version list is not available or empty, or the config cannot be
-    /// saved.
-    fn set_jar_type(&self, jar_type: JarType) -> Result<()> {
+    /// Returns an error if the version list is not available or empty, or [`Self::switch`] fails.
+    fn set_jar_type(&self, jar_type: JarType, clear_addons: bool) -> Result<()> {
         let versions = self.versions(jar_type)?;
         let current = self.state().config.as_ref().context("the config isn't available yet")?.server.version.clone();
         let same = versions.iter().find(|version| version.id == current);
         let newest = || versions.iter().find(|version| !version.preview);
         let version = same.or_else(newest).or(versions.first()).context("there are no versions to choose from")?.clone();
-        self.change_config(|config| {
-            config.server.jar_type = jar_type;
-            config.server.version = version.id.clone();
-        })?;
+        self.switch(jar_type, version.id.clone(), clear_addons)?;
         if jar_type == JarType::Paper && matches!(version.note.as_str(), "alpha" | "beta") {
             let text = format!("Paper only has {} builds of {} so far, they can have more bugs", version.note, version.id);
             self.say(Tone::Bad, text);
+        }
+        Ok(())
+    }
+
+    /// Selects a jar type and version, and deletes all add-ons if that is a change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there are add-ons and `clear_addons` is not set, another job holds the
+    /// side slot, the config cannot be saved, or an add-on cannot be deleted.
+    fn switch(&self, jar_type: JarType, version: String, clear_addons: bool) -> Result<()> {
+        let target = self.target()?;
+        if target.jar_type == jar_type && target.version == version {
+            return Ok(());
+        }
+        // Keeps add-ons for the old version from being installed in the meantime
+        let _job = self.claim("Switching the version", Needs::Side)?;
+        ensure!(clear_addons || addons::count() == 0, "this deletes all plugins and mods, so it has to be confirmed first");
+        let name = format!("{jar_type} {version}");
+        self.change_config(|config| {
+            config.server.jar_type = jar_type;
+            config.server.version = version;
+        })?;
+        let count = addons::clear().context("the version was changed, but not all plugins and mods could be deleted")?;
+        if count > 0 {
+            self.note_change();
+            self.say(Tone::Good, format!("Switched to {name} and deleted the old plugins and mods ({count})"));
         }
         Ok(())
     }

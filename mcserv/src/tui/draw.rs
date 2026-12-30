@@ -746,8 +746,14 @@ fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
         return;
     };
     let [top, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).spacing(gap).areas(area);
-    let (title, button) = if jar_type == JarType::Fabric { ("Mods", "Upload Mods") } else { ("Plugins", "Upload Plugins") };
-    item_button(app, buffer, top, button, GREEN_SURFACE, Act::UploadAddon);
+    let title = if jar_type == JarType::Fabric { "Mods" } else { "Plugins" };
+    let updates = app.updates().len();
+    let columns = Layout::horizontal(vec![Constraint::Fill(1); if updates > 0 { 3 } else { 2 }]).spacing(1).split(top);
+    item_button(app, buffer, columns[0], &format!("Find {title}"), GREEN_SURFACE, Act::BrowseAddons);
+    item_button(app, buffer, columns[1], "Upload", STONE_SURFACE, Act::UploadAddon);
+    if updates > 0 {
+        item_button(app, buffer, columns[2], &format!("Update {updates}"), STONE_SURFACE, Act::UpdateAddons);
+    }
     let inner = panel(buffer, list, title);
     if app.snapshot.restart_needed {
         text_right(buffer, list.right() - 2, list.y, " Restart to apply ", NOTICE, true);
@@ -762,7 +768,12 @@ fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
         let color = if focused { TEXT } else if addon.enabled { MUTED } else { FAINT };
         let end = text(buffer, line.x + 2, line.y, 30, &printable(&addon.name), color, focused);
         text(buffer, end + 1, line.y, 16, &printable(&addon.version), DIAMOND, false);
-        let (hint, color) = if addon.enabled { (size_text(addon.size), FAINT) } else { ("disabled".into(), NOTICE) };
+        let outdated = app.origins.get(file).is_some_and(|origin| origin.update.is_some());
+        let (hint, color) = match () {
+            _ if !addon.enabled => ("disabled".into(), NOTICE),
+            _ if outdated => ("update available".into(), GOLD),
+            _ => (size_text(addon.size), FAINT),
+        };
         text_right(buffer, line.right() - 2, line.y, &hint, color, false);
     });
 }
@@ -969,6 +980,8 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
     use super::*;
+    use crate::addons::Addon;
+    use crate::modrinth::{Install, Origin, Page, Plan, Project};
     use crate::protocol::{Activity, Job, Review, Snapshot, Upload, UploadKind};
     use crate::provisioner::Version;
     use crate::server::players::Player;
@@ -1227,7 +1240,121 @@ mod tests {
         let screen = render(&mut app, 80, 24);
         assert!(screen.contains("99.1") && screen.contains("99.0") && !screen.contains("99.2"));
         press(&mut app, &[KeyCode::Enter]);
-        assert!(matches!(&app.last_sent, Some(Command::SetVersion(version)) if version == "99.1"));
+        assert!(matches!(&app.last_sent, Some(Command::SetVersion { version, clear_addons: false }) if version == "99.1"));
+    }
+
+    #[test]
+    fn switching_the_version_warns_about_addons() {
+        let mut app = app();
+        app.snapshot.addon_count = 3;
+        tabs::act(&mut app, Act::JarType, 0);
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("Switch to Fabric?") && screen.contains("all 3 plugins"), "{screen}");
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(app.popups.is_empty() && app.last_sent.is_none());
+
+        tabs::act(&mut app, Act::Version, 0);
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        assert!(render(&mut app, 64, 20).contains("Switch to Paper 1.12.2?"));
+        assert!(app.last_sent.is_none());
+        press(&mut app, &[KeyCode::Right, KeyCode::Enter]);
+        assert_eq!(app.last_sent, Some(Command::SetVersion { version: "1.12.2".into(), clear_addons: true }));
+        // Selecting the current version again deletes nothing
+        app.last_sent = None;
+        tabs::act(&mut app, Act::Version, 0);
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(app.popups.is_empty());
+    }
+
+    fn found(id: &str) -> Project {
+        Project {
+            id: id.into(),
+            slug: id.into(),
+            title: format!("Plugin {id}"),
+            author: "someone".into(),
+            description: "Does a lot of useful things. ".repeat(6),
+            downloads: 1_234_567,
+            version: "1.0".into(),
+            preview: false,
+            size: 2_000_000,
+        }
+    }
+
+    #[test]
+    fn addons_can_be_found_and_installed() {
+        let mut app = app();
+        app.tab = Tab::Addons;
+        app.snapshot.addons =
+            vec![Addon { file: "b.jar".into(), name: "B".into(), version: "1".into(), size: 5, enabled: true }];
+        app.on_message(Message::Origins(Ok([("b.jar".into(), Origin { project: "b".into(), update: None })].into())));
+        tabs::act(&mut app, Act::BrowseAddons, 0);
+        app.receive_messages();
+        let page = |ids: &[&str], next| Ok(Page { projects: ids.iter().map(|id| found(id)).collect(), next });
+        app.on_message(Message::Addons { query: "old text".into(), offset: 0, page: page(&["z"], None) });
+        app.on_message(Message::Addons { query: String::new(), offset: 0, page: page(&["a", "b", "c"], None) });
+        for (width, height) in [(64, 20), (100, 34), (200, 60)] {
+            let screen = render(&mut app, width, height);
+            for part in ["Plugin a", "Plugin c", "installed", "1.2M", "Does a lot", "Most popular for Paper", "Cancel"] {
+                assert!(screen.contains(part), "{width} {part}\n{screen}");
+            }
+            assert!(!screen.contains("Plugin z"));
+        }
+        press(&mut app, &[KeyCode::Enter, KeyCode::Down, KeyCode::Enter]);
+        assert!(render(&mut app, 64, 20).contains("is installed already"));
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        assert!(render(&mut app, 64, 20).contains("Install 2"));
+        press(&mut app, &[KeyCode::Tab, KeyCode::Enter]);
+
+        let install = |id: &str, needed_by: Option<&str>| Install {
+            release: format!("release {id}"),
+            title: format!("Plugin {id}"),
+            version: "1.0".into(),
+            size: 1_000_000,
+            needed_by: needed_by.map(str::to_string),
+            update: false,
+        };
+        let plan = Plan {
+            installs: vec![install("a", None), install("c", None), install("d", Some("Plugin a"))],
+            warnings: vec!["Plugin c doesn't work together with Plugin x".into()],
+        };
+        app.on_message(Message::AddonPlan { projects: vec!["a".into()], plan: Ok(Plan::default()) });
+        assert!(!render(&mut app, 64, 20).contains("Ready to install?"));
+        app.on_message(Message::AddonPlan { projects: vec!["a".into(), "c".into()], plan: Ok(plan) });
+        let screen = render(&mut app, 64, 20);
+        for part in ["needed by Plugin a", "3.0 MB in total", "Install 3", "work together", "Back"] {
+            assert!(screen.contains(part), "{part}\n{screen}");
+        }
+        press(&mut app, &[KeyCode::Enter]);
+        let command = Command::InstallAddons(["a", "c", "d"].map(|id| format!("release {id}")).into());
+        assert_eq!(app.last_sent, Some(command.clone()));
+        app.on_message(Message::Done(command.clone(), Err("no space".into())));
+        assert!(render(&mut app, 64, 20).contains("No space"));
+        press(&mut app, &[KeyCode::Enter]);
+        app.on_message(Message::Done(command, Ok(())));
+        assert!(app.popups.is_empty());
+    }
+
+    #[test]
+    fn updates_are_offered() {
+        let mut app = app();
+        app.tab = Tab::Addons;
+        let addon = |file: &str, enabled| Addon { file: file.into(), name: file.into(), version: "1".into(), size: 5, enabled };
+        app.snapshot.addons = vec![addon("a.jar", true), addon("b.jar", true), addon("c.jar.disabled", false)];
+        assert!(!render(&mut app, 64, 20).contains("Update"));
+        let origin = |id: &str| Origin { project: id.into(), update: Some("2.0".into()) };
+        app.on_message(Message::Origins(Ok([("a.jar".into(), origin("a")), ("c.jar.disabled".into(), origin("c"))].into())));
+        assert_eq!(app.updates(), ["a"]);
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("Update 1") && screen.contains("update available"), "{screen}");
+        tabs::act(&mut app, Act::Addon("a.jar".into()), 0);
+        assert!(render(&mut app, 64, 20).contains("Update to 2.0"));
+        press(&mut app, &[KeyCode::Enter]);
+        app.receive_messages();
+        app.on_message(Message::AddonPlan { projects: vec!["a".into()], plan: Err("offline".into()) });
+        assert!(render(&mut app, 64, 20).contains("Offline"));
+        press(&mut app, &[KeyCode::Esc]);
+        assert!(app.popups.is_empty());
     }
 
     #[test]

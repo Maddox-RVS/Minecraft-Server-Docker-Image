@@ -8,6 +8,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier};
 
 use super::app::{App, Target, capitalized};
+use super::browser::Browser;
 use super::field::TextField;
 use super::theme::*;
 use super::time_picker::TimePicker;
@@ -65,6 +66,8 @@ pub enum Popup {
     NewWorld(NewWorldForm),
     /// The import of an upload.
     Upload(UploadPopup),
+    /// The search for plugins or mods.
+    Browse(Browser),
 }
 
 // The numbers of parts that are not rows, which are higher than the number of any row
@@ -76,7 +79,7 @@ pub const YES: usize = 10_001;
 /// The switch in the version picker.
 const SWITCH: usize = 10_002;
 /// The text field.
-const FIELD: usize = 10_003;
+pub const FIELD: usize = 10_003;
 
 /// The focused part of a popup with buttons.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,6 +133,7 @@ impl Popup {
             Popup::Versions(picker) => picker.on_key(app, key),
             Popup::NewWorld(form) => form.on_key(app, key),
             Popup::Upload(upload) => upload.on_key(app, key),
+            Popup::Browse(browser) => browser.on_key(app, key),
         }
     }
 
@@ -139,6 +143,7 @@ impl Popup {
             Popup::Menu(_) | Popup::Confirm(_) | Popup::Time(_) => false,
             Popup::Input(input) => input.focus == Focus::Field,
             Popup::Versions(_) => true,
+            Popup::Browse(browser) => browser.takes_text(),
             Popup::NewWorld(form) => form.focus < 2,
             Popup::Upload(upload) => {
                 upload.has_field() && upload.review.is_some() && !upload.leaving && upload.focus == Focus::Field
@@ -151,6 +156,7 @@ impl Popup {
         match self {
             Popup::Menu(_) | Popup::Versions(_) => self.on_key(app, key),
             Popup::Time(picker) => picker.on_scroll(app, key),
+            Popup::Browse(browser) => browser.on_scroll(app, key),
             Popup::Upload(upload) if upload.scrolls() => upload.on_key(app, key),
             _ => Step::Stay,
         }
@@ -180,6 +186,7 @@ impl Popup {
             }
             Popup::NewWorld(form) => form.on_click(app, index),
             Popup::Upload(upload) => upload.on_click(app, index),
+            Popup::Browse(browser) => browser.on_click(app, index),
         }
     }
 
@@ -189,6 +196,14 @@ impl Popup {
             Popup::Upload(upload) => upload.on_update(app),
             _ => Step::Stay,
         }
+    }
+
+    /// Handles the passing of time.
+    pub fn on_tick(&mut self, app: &App) -> Step {
+        if let Popup::Browse(browser) = self {
+            browser.on_tick(app);
+        }
+        Step::Stay
     }
 
     /// Handles the arrival of a version list.
@@ -218,6 +233,10 @@ impl Popup {
                 finish(app, &mut form.error, result)
             }
             Popup::Upload(upload) => upload.on_done(app, command, result),
+            Popup::Browse(browser) if browser.sent.as_ref() == Some(command) => {
+                browser.sent = None;
+                finish(app, &mut browser.error, result)
+            }
             _ => Step::Stay,
         }
     }
@@ -237,6 +256,7 @@ impl Popup {
             Popup::NewWorld(form) if form.focus < 2 => &[("▲ ▼", "move"), ("◀ ▶", "cursor"), ("Enter", "next"), ("Esc", "cancel")],
             Popup::NewWorld(form) if form.focus < FORM_ROWS => &[("▲ ▼", "move"), ("◀ ▶", "change"), ("Esc", "cancel")],
             Popup::NewWorld(_) => BUTTON_KEYS,
+            Popup::Browse(browser) => browser.keys(),
             Popup::Upload(upload) if upload.leaving => &[("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "back")],
             Popup::Upload(upload) => match &upload.review {
                 None => &[("▲ ▼", "move"), ("Enter", "import"), ("Del", "delete"), ("Esc", "close")],
@@ -265,6 +285,7 @@ impl Popup {
             Popup::Versions(picker) => picker.draw(app, buffer, area),
             Popup::NewWorld(form) => form.draw(app, buffer, area),
             Popup::Upload(upload) => upload.draw(app, buffer, area),
+            Popup::Browse(browser) => browser.draw(app, buffer, area),
         };
         app.targets.extend(targets.into_iter().map(|(area, index)| (area, Target::Popup(index))));
     }
@@ -477,6 +498,14 @@ impl Confirm {
     }
 }
 
+/// Creates the warning that switching to another jar type or version deletes the add-ons.
+pub fn confirm_switch(app: &App, name: &str, command: Command) -> Popup {
+    let count = app.snapshot.addon_count;
+    let (what, they) = if count == 1 { ("the installed plugin or mod".to_string(), "it") } else { (format!("all {count} plugins and mods"), "they") };
+    let text = format!("Switch to {name}? This deletes {what}, because {they} may not work with it. Settings are kept.");
+    Popup::Confirm(Confirm::new("Switch version", text, "Delete and switch", Choice::Send(command)))
+}
+
 // ---- Text input ----
 
 /// What an [`Input`] is for.
@@ -677,10 +706,15 @@ impl VersionPicker {
             }
             KeyCode::Enter => {
                 if let Some(version) = self.matching(app).get(self.selected).map(|version| version.id.clone()) {
-                    if let Some(config) = &mut app.snapshot.config {
-                        config.server.version = version.clone();
+                    let command = Command::SetVersion { version: version.clone(), clear_addons: app.snapshot.addon_count > 0 };
+                    if app.snapshot.addon_count > 0 && Self::current(app) != Some(version.as_str()) {
+                        app.popups.push(confirm_switch(app, &format!("{} {version}", self.jar_type), command));
+                        return Step::Close;
                     }
-                    app.send(Command::SetVersion(version));
+                    if let Some(config) = &mut app.snapshot.config {
+                        config.server.version = version;
+                    }
+                    app.send(command);
                     return Step::Close;
                 }
             }

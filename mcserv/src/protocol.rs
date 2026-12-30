@@ -3,9 +3,12 @@
 //! Each message is one line of JSON. The TUI sends a [`Request`], and the service answers it with
 //! one [`Response`].
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::addons::Addon;
+use crate::modrinth::{Origin, Page, Plan};
 use crate::provisioner::Version;
 use crate::provisioner::cfgmaker::{Config, JarType, ServerConfig};
 use crate::schedule::ClockTime;
@@ -40,6 +43,20 @@ pub enum Request {
         /// The start of the command, or an empty string for a list of all commands.
         command: String,
     },
+    /// Searches Modrinth for plugins or mods that work on the server.
+    SearchAddons {
+        /// The text to search for, or an empty string for the most popular ones.
+        query: String,
+        /// Where the results start.
+        offset: usize,
+    },
+    /// Asks what has to be installed for a choice of plugins or mods.
+    PlanAddons {
+        /// The identifiers of the projects on Modrinth.
+        projects: Vec<String>,
+    },
+    /// Asks which installed plugins or mods come from Modrinth.
+    AddonOrigins,
     /// Asks the service to carry out a command.
     Do(Command),
 }
@@ -69,6 +86,12 @@ pub enum Response {
     Versions(Vec<Version>),
     /// The answer to [`Request::Usage`].
     Usage(Usage),
+    /// The answer to [`Request::SearchAddons`].
+    Addons(Page),
+    /// The answer to [`Request::PlanAddons`].
+    AddonPlan(Plan),
+    /// The answer to [`Request::AddonOrigins`], by the name of the jar file.
+    AddonOrigins(HashMap<String, Origin>),
     /// The command was accepted.
     ///
     /// Work that takes longer continues in the background and is reported through
@@ -96,9 +119,21 @@ pub enum Command {
         accept_risk: bool,
     },
     /// Selects the server software.
-    SetJarType(JarType),
+    SetJarType {
+        /// The new jar type.
+        jar_type: JarType,
+        /// Whether to delete all plugins and mods. The change is refused without this if there are
+        /// any.
+        clear_addons: bool,
+    },
     /// Selects the Minecraft version.
-    SetVersion(String),
+    SetVersion {
+        /// The new version.
+        version: String,
+        /// Whether to delete all plugins and mods. The change is refused without this if there are
+        /// any.
+        clear_addons: bool,
+    },
     /// Sets whether the version picker shows previews of a jar type.
     ShowSnapshots {
         /// The jar type that the setting is for.
@@ -175,6 +210,8 @@ pub enum Command {
     CancelImport,
     /// Deletes an upload.
     DeleteUpload(String),
+    /// Installs these versions of plugins or mods from Modrinth.
+    InstallAddons(Vec<String>),
     /// Deletes an installed plugin or mod by its file name.
     DeleteAddon(String),
     /// Enables or disables a plugin or mod while the server is off.
@@ -338,6 +375,8 @@ pub struct Snapshot {
     pub clock: String,
     /// The installed plugins or mods.
     pub addons: Vec<Addon>,
+    /// The number of installed plugins and mods, including those of other jar types.
+    pub addon_count: usize,
     /// The contents of the upload folder.
     pub uploads: Vec<Upload>,
     /// The outcome of the last check of an upload.

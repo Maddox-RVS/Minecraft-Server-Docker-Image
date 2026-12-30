@@ -1,5 +1,6 @@
 //! The state of the TUI, its input and its connection to the service.
 
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -15,6 +16,7 @@ use super::field::TextField;
 use super::popup::{Popup, Step};
 use super::tabs::{self, Act, Tab};
 use crate::client::Client;
+use crate::modrinth::{Origin, Page, Plan};
 use crate::protocol::{Command, Phase, Request, Response, Snapshot, Tone, Usage};
 use crate::provisioner::Version;
 use crate::provisioner::cfgmaker::JarType;
@@ -25,6 +27,8 @@ const REFRESH: Duration = Duration::from_millis(400);
 const TOAST_TIME: Duration = Duration::from_secs(6);
 /// How long to wait before asking for the same usage again.
 const USAGE_RETRY: Duration = Duration::from_secs(8);
+/// How long to wait before asking again where add-ons come from, after a failure.
+const ORIGINS_RETRY: Duration = Duration::from_secs(60);
 /// The maximum number of console lines that are kept.
 const KEPT_LINES: usize = 3000;
 
@@ -46,9 +50,30 @@ pub enum Message {
     Versions(JarType, Result<Vec<Version>, String>),
     /// How a console command is used, or `None` if the server did not tell.
     Usage(String, Option<Usage>),
+    /// Search results for plugins or mods.
+    Addons {
+        /// The text that was searched for.
+        query: String,
+        /// Where the results start.
+        offset: usize,
+        /// The results, or why there are none.
+        page: Result<Page, String>,
+    },
+    /// What has to be installed for a choice of plugins or mods.
+    AddonPlan {
+        /// The chosen projects.
+        projects: Vec<String>,
+        /// The plan, or why there is none.
+        plan: Result<Plan, String>,
+    },
+    /// Where the installed plugins or mods come from, by file name.
+    Origins(Result<HashMap<String, Origin>, String>),
     /// A command that was answered, with its outcome.
     Done(Command, Result<(), String>),
 }
+
+/// The server and the files with their sizes that a request about add-ons is for.
+type OriginsKey = (JarType, String, Vec<(String, u64)>);
 
 /// What the connection thread asks the service for.
 #[derive(Default)]
@@ -123,6 +148,10 @@ pub struct App {
     pub popups: Vec<Popup>,
     /// The versions that were requested last, once they arrive.
     pub versions: Option<(JarType, Result<Vec<Version>, String>)>,
+    /// Where the installed plugins or mods come from, by file name.
+    pub origins: HashMap<String, Origin>,
+    /// The server and files that `origins` was requested for, and when to repeat a failed request.
+    origins_asked: Option<(OriginsKey, Option<Instant>)>,
     /// The state of the Console tab.
     pub console: Console,
     /// Whether the advanced settings are shown.
@@ -168,6 +197,8 @@ impl App {
             lost: None,
             popups: vec![],
             versions: None,
+            origins: HashMap::new(),
+            origins_asked: None,
             console: Console::default(),
             advanced_open: false,
             toast: None,
@@ -225,6 +256,68 @@ impl App {
         #[cfg(test)]
         self.last_sent.replace(command.clone());
         self.commands.send(command).ok();
+    }
+
+    /// Sends a request to the service in the background. `report` turns the answer into a message.
+    pub fn ask(&self, request: Request, report: impl FnOnce(Result<Response, String>) -> Message + Send + 'static) {
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let reply = match Client::patient().request(&request) {
+                Ok(Response::Error(error)) => Err(error),
+                reply => reply.map_err(|error| format!("{error:#}")),
+            };
+            sender.send(report(reply)).ok();
+        });
+    }
+
+    /// Requests where the installed plugins or mods come from, if they changed since the last time.
+    fn fetch_origins(&mut self) {
+        let snapshot = &self.snapshot;
+        let Some(server) = snapshot.config.as_ref().map(|config| &config.server) else { return };
+        if self.tab != Tab::Addons {
+            return;
+        }
+        let files = snapshot.addons.iter().map(|addon| (addon.file.clone(), addon.size)).collect();
+        let key = (server.jar_type, server.version.clone(), files);
+        let is_current = |(asked, retry): &(OriginsKey, Option<Instant>)| {
+            *asked == key && retry.is_none_or(|retry| Instant::now() < retry)
+        };
+        if self.origins_asked.as_ref().is_some_and(is_current) {
+            return;
+        }
+        let is_empty = snapshot.addons.is_empty();
+        self.origins_asked = Some((key, None));
+        if !is_empty {
+            self.ask(Request::AddonOrigins, |reply| {
+                Message::Origins(reply.and_then(|response| match response {
+                    Response::AddonOrigins(origins) => Ok(origins),
+                    _ => Err("unexpected reply".into()),
+                }))
+            });
+        }
+    }
+
+    /// Returns the origins of the plugins or mods that are still installed.
+    fn installed_origins(&self) -> impl Iterator<Item = &Origin> {
+        self.snapshot.addons.iter().filter_map(|addon| self.origins.get(&addon.file))
+    }
+
+    /// Returns the projects of the enabled plugins or mods that have an update.
+    pub fn updates(&self) -> Vec<String> {
+        let enabled = self.snapshot.addons.iter().filter(|addon| addon.enabled);
+        let origins = enabled.filter_map(|addon| self.origins.get(&addon.file));
+        let mut projects: Vec<String> =
+            origins.filter(|origin| origin.update.is_some()).map(|origin| origin.project.clone()).collect();
+        projects.sort();
+        projects.dedup();
+        projects
+    }
+
+    /// Returns the update for a project, or `Some(None)` if its newest version is installed.
+    ///
+    /// Returns `None` if the project is not installed.
+    pub fn addon_update(&self, project: &str) -> Option<Option<String>> {
+        self.installed_origins().find(|origin| origin.project == project).map(|origin| origin.update.clone())
     }
 
     /// Requests the versions of a jar type in the background.
@@ -297,6 +390,8 @@ impl App {
     pub fn receive_messages(&mut self) {
         self.tick += 1;
         self.fetch_usage();
+        self.fetch_origins();
+        popup_step(self, |popup, app| popup.on_tick(app));
         self.interest.lock().unwrap_or_else(PoisonError::into_inner).diagnostics = self.tab == Tab::Diagnostics;
         while let Ok(message) = self.messages.try_recv() {
             self.on_message(message);
@@ -347,6 +442,29 @@ impl App {
             Message::Versions(jar_type, versions) => {
                 self.versions = Some((jar_type, versions));
                 popup_step(self, |popup, app| popup.on_versions(app));
+            }
+            Message::Addons { query, offset, page } => {
+                if let Some(Popup::Browse(browser)) = self.popups.last_mut() {
+                    browser.on_results(&query, offset, page);
+                }
+            }
+            Message::AddonPlan { projects, plan } => {
+                if let Some(Popup::Browse(browser)) = self.popups.last_mut() {
+                    browser.on_plan(&projects, plan);
+                }
+            }
+            Message::Origins(Ok(origins)) => {
+                let focused = self.focused();
+                self.origins = origins;
+                // The update button changes the positions of the items below it
+                if let Some(index) = focused.and_then(|act| tabs::items(self).iter().position(|item| *item == act)) {
+                    self.focus[self.tab as usize] = index;
+                }
+            }
+            Message::Origins(Err(_)) => {
+                if let Some((_, retry)) = &mut self.origins_asked {
+                    *retry = Some(Instant::now() + ORIGINS_RETRY);
+                }
             }
             Message::Usage(command, usage) => {
                 if let Some(usage) = usage {

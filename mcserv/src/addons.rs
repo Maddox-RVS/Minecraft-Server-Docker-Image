@@ -73,9 +73,33 @@ pub fn folder(jar_type: JarType) -> Option<&'static str> {
 /// # Errors
 ///
 /// Returns an error for [`JarType::Vanilla`], which has no such folder, or if `HOME` is not set.
-fn directory(jar_type: JarType) -> Result<PathBuf> {
+pub fn directory(jar_type: JarType) -> Result<PathBuf> {
     let folder = folder(jar_type).context("vanilla servers can't use plugins or mods")?;
     Ok(server_dir()?.join(folder))
+}
+
+/// Returns the number of installed add-ons of all jar types, including disabled ones.
+pub fn count() -> usize {
+    JarType::ALL.iter().map(|jar_type| list(*jar_type).len()).sum()
+}
+
+/// Deletes the installed add-ons of all jar types, including disabled ones, and returns how many
+/// there were.
+///
+/// Their settings are kept.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be deleted.
+pub fn clear() -> Result<usize> {
+    let mut count = 0;
+    for &jar_type in JarType::ALL {
+        for addon in list(jar_type) {
+            delete(jar_type, &addon.file)?;
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// Lists the installed add-ons of a jar type, including disabled ones, sorted by name.
@@ -96,7 +120,7 @@ pub fn list(jar_type: JarType) -> Vec<Addon> {
             }
             let metadata = entry.metadata().ok()?;
             let size = metadata.len();
-            let (_, name, version) = remembered(&entry.path(), (size, metadata.modified().ok()))
+            let (_, name, version) = remembered(&entry.path(), jar_type, (size, metadata.modified().ok()))
                 .unwrap_or_else(|_| (jar_type, jar[..jar.len() - 4].to_string(), String::new()));
             Some(Addon { enabled: jar == file, file, name, version, size })
         })
@@ -120,19 +144,19 @@ type Description = (JarType, String, String);
 
 /// Returns the result of [`describe`], and reads a jar only once per `state`.
 ///
-/// `state` is the file's size and modification time.
+/// `state` is the file's size and modification time. `path` has to be in the folder of `jar_type`.
 ///
 /// # Errors
 ///
 /// Returns an empty error if [`describe`] fails. Failures are remembered as well.
-fn remembered(path: &Path, state: (u64, Option<SystemTime>)) -> Result<Description, ()> {
+fn remembered(path: &Path, jar_type: JarType, state: (u64, Option<SystemTime>)) -> Result<Description, ()> {
     type Known = HashMap<PathBuf, ((u64, Option<SystemTime>), Result<Description, ()>)>;
     static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
     let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
     match known.get(path) {
         Some((seen, description)) if *seen == state => description.clone(),
         _ => {
-            let description = describe(path).map_err(|_| ());
+            let description = describe(path, jar_type).map_err(|_| ());
             known.insert(path.into(), (state, description.clone()));
             description
         }
@@ -141,25 +165,29 @@ fn remembered(path: &Path, state: (u64, Option<SystemTime>)) -> Result<Descripti
 
 /// Reads the software a jar is made for, its name and its version from the description inside it.
 ///
+/// Some jars are made for several kinds of software. `preferred` is returned if it is one of them.
+///
 /// # Errors
 ///
 /// Returns an error if the file is not a readable zip archive, or contains neither a plugin nor a
 /// mod description.
-fn describe(path: &Path) -> Result<Description> {
+fn describe(path: &Path, preferred: JarType) -> Result<Description> {
     let mut jar = ZipArchive::new(BufReader::new(File::open(path)?)).context("the file is damaged or incomplete")?;
     let mut text = |name: &str| {
         let mut text = String::new();
         jar.by_name(name).ok()?.take(MAX_DESCRIPTION).read_to_string(&mut text).ok()?;
         Some(text)
     };
-    if let Some(yaml) = text("paper-plugin.yml").or_else(|| text("plugin.yml")) {
+    let plugin = text("paper-plugin.yml").or_else(|| text("plugin.yml"));
+    let fabric_mod = text("fabric.mod.json");
+    if let Some(yaml) = plugin.filter(|_| preferred != JarType::Fabric || fabric_mod.is_none()) {
         let value = |key: &str| {
             let line = yaml.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix(':'));
             line.map(|value| value.trim().trim_matches(['"', '\'']).to_string()).unwrap_or_default()
         };
         return Ok((JarType::Paper, value("name"), value("version")));
     }
-    if let Some(json) = text("fabric.mod.json") {
+    if let Some(json) = fabric_mod {
         // Some mods have raw line breaks inside strings, which strict JSON does not allow
         let json: Value = serde_json::from_str(&json.replace(['\n', '\r', '\t'], " ")).unwrap_or_default();
         let value = |key: &str| json[key].as_str().unwrap_or_default().to_string();
@@ -259,7 +287,7 @@ pub fn check(upload: &Path, jar_type: JarType) -> Result<(Addon, Vec<String>)> {
     let file = upload.file_name().and_then(|name| name.to_str()).context("the upload has an unreadable name")?;
     let metadata = fs::symlink_metadata(upload).context("the upload is gone")?;
     ensure!(metadata.is_file() && is_jar(file), "upload a .jar file, or a folder or .zip file with .jar files in it");
-    let (made_for, name, version) = describe(upload)?;
+    let (made_for, name, version) = describe(upload, jar_type)?;
     ensure!(
         made_for == jar_type,
         "this is a {}, but the server uses {jar_type}",
@@ -347,13 +375,21 @@ mod tests {
     #[test]
     fn tells_plugins_and_mods_apart() {
         let plugin = jar("plugin", "plugin.yml", "main: a.B\nname: 'WorldEdit'\nversion: \"7.3\"\ncommands:\n  name: x\n");
-        assert_eq!(describe(&plugin).unwrap(), (JarType::Paper, "WorldEdit".into(), "7.3".into()));
+        assert_eq!(describe(&plugin, JarType::Paper).unwrap(), (JarType::Paper, "WorldEdit".into(), "7.3".into()));
         let fabric = jar("mod", "fabric.mod.json", "{\"id\": \"lithium\", \"version\": \"1\", \"description\": \"two\nlines\"}");
-        assert_eq!(describe(&fabric).unwrap(), (JarType::Fabric, "lithium".into(), "1".into()));
+        assert_eq!(describe(&fabric, JarType::Paper).unwrap(), (JarType::Fabric, "lithium".into(), "1".into()));
         let other = jar("other", "readme.txt", "hi");
-        assert!(describe(&other).is_err());
+        assert!(describe(&other, JarType::Paper).is_err());
+        let both = jar("both", "plugin.yml", "name: Via");
+        let mut writer = zip::ZipWriter::new_append(File::options().read(true).write(true).open(&both).unwrap()).unwrap();
+        writer.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"{}").unwrap();
+        writer.finish().unwrap();
+        for jar_type in [JarType::Paper, JarType::Fabric] {
+            assert_eq!(describe(&both, jar_type).unwrap().0, jar_type);
+        }
         assert!(check(&plugin, JarType::Fabric).unwrap_err().to_string().contains("Paper plugin"));
-        [plugin, fabric, other].iter().for_each(|path| fs::remove_file(path).unwrap());
+        [plugin, fabric, other, both].iter().for_each(|path| fs::remove_file(path).unwrap());
     }
 
     #[test]

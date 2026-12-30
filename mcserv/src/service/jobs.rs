@@ -16,6 +16,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use super::{Checked, Service, monitor};
 use crate::addons;
+use crate::modrinth;
 use crate::protocol::{Job, Phase, Review, Tone, UploadKind};
 use crate::provisioner::cfgmaker::{self, Config, JarType, ServerConfig};
 use crate::provisioner::jarinstaller::{self, InstalledJar};
@@ -957,6 +958,63 @@ impl Service {
                 Err(error)
             }
         }
+    }
+
+    /// Installs versions of add-ons from Modrinth in the background.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another job holds the side slot.
+    pub fn begin_install(self: &Arc<Self>, releases: Vec<String>) -> Result<()> {
+        self.spawn("Installing", Needs::Side, move |service, job| {
+            let staging = archive::new_staging("modrinth")?;
+            let result = service.install_releases(job, &releases, &staging);
+            fs::remove_dir_all(&staging).ok();
+            result
+        })
+    }
+
+    /// Downloads versions of add-ons to a holding folder and installs them.
+    ///
+    /// Nothing is installed unless every download is intact and works on the server. Installed
+    /// files of the same projects are replaced. Returns the message for the user.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a download or check fails, the container is stopping, or a file cannot
+    /// be installed.
+    fn install_releases(&self, job: &Running, releases: &[String], staging: &Path) -> Result<String> {
+        let target = self.target()?;
+        let jar_type = target.jar_type;
+        job.step("Asking Modrinth");
+        let old = self.origins(&target)?;
+        let space = |total| archive::ensure_space(staging, total);
+        let downloads = modrinth::download(&target, releases, staging, space, |done, total| {
+            ensure!(!self.is_stopping(), "the container is stopping");
+            job.progress(done, total);
+            Ok(())
+        })?;
+        for download in &downloads {
+            let file = download.path.file_name().unwrap_or_default().to_string_lossy();
+            addons::check(&download.path, jar_type).with_context(|| format!("{file} can't be installed"))?;
+        }
+        let mut names = vec![];
+        for download in &downloads {
+            let error = || format!("only {} of {} could be installed", names.len(), downloads.len());
+            let addon = addons::install(&download.path, jar_type, true).with_context(error)?;
+            self.note_change();
+            // A new version can have another name inside, which the installation does not recognize
+            for (file, _) in old.iter().filter(|(file, origin)| origin.project == download.project && **file != addon.file) {
+                if addons::list(jar_type).iter().any(|installed| installed.file == *file) {
+                    addons::delete(jar_type, file)?;
+                }
+            }
+            names.push(addon.name);
+        }
+        Ok(match &names[..] {
+            [only] => format!("Installed {only}"),
+            all => format!("Installed {}", addon_count(all.len(), jar_type)),
+        })
     }
 
     /// Lets players download the pack with this checksum from an address.

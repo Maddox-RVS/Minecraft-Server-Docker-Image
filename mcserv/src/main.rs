@@ -6,6 +6,7 @@
 
 pub mod addons;
 pub mod client;
+pub mod modrinth;
 pub mod protocol;
 pub mod provisioner;
 pub mod schedule;

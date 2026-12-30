@@ -1,7 +1,10 @@
 //! The items in each tab, and what they do.
 
 use super::app::App;
-use super::popup::{Choice, Confirm, Entry, Input, InputKind, Menu, NewWorldForm, Popup, UploadPopup, VersionPicker};
+use super::browser::Browser;
+use super::popup::{
+    Choice, Confirm, Entry, Input, InputKind, Menu, NewWorldForm, Popup, UploadPopup, VersionPicker, confirm_switch, printable,
+};
 use super::time_picker::TimePicker;
 use crate::addons;
 use crate::protocol::{Command, Phase, Tone, UploadKind};
@@ -102,6 +105,10 @@ pub enum Act {
     BackupKeep,
     /// The backup with this file name.
     Backup(String),
+    /// The button that searches for plugins or mods.
+    BrowseAddons,
+    /// The button that updates plugins or mods.
+    UpdateAddons,
     /// The button that uploads a plugin or mod.
     UploadAddon,
     /// The plugin or mod with this file name.
@@ -206,7 +213,8 @@ pub fn items(app: &App) -> Vec<Act> {
         Tab::Addons if addons::folder(jar_type(app)).is_none() => vec![],
         Tab::Addons => {
             let addons = snapshot.addons.iter().map(|addon| Act::Addon(addon.file.clone()));
-            std::iter::once(Act::UploadAddon).chain(addons).collect()
+            let update = (!app.updates().is_empty()).then_some(Act::UpdateAddons);
+            [Act::BrowseAddons, Act::UploadAddon].into_iter().chain(update).chain(addons).collect()
         }
         Tab::Settings => {
             let (common, advanced) = settings(app);
@@ -251,7 +259,16 @@ pub fn act(app: &mut App, act: Act, step: isize) {
             };
             let entries = JarType::ALL
                 .iter()
-                .map(|jar_type| Entry::new(about(*jar_type), Choice::Send(Command::SetJarType(*jar_type))))
+                .map(|jar_type| {
+                    let clears = app.snapshot.addon_count > 0 && *jar_type != current;
+                    let command = Command::SetJarType { jar_type: *jar_type, clear_addons: clears };
+                    let choice = if clears {
+                        Choice::Open(Box::new(confirm_switch(app, &jar_type.to_string(), command)))
+                    } else {
+                        Choice::Send(command)
+                    };
+                    Entry::new(about(*jar_type), choice)
+                })
                 .collect();
             let selected = JarType::ALL.iter().position(|jar_type| *jar_type == current).unwrap_or(0);
             app.popups.push(Popup::Menu(Menu { title: "Jar type".into(), lines: vec![], entries, selected }));
@@ -279,6 +296,8 @@ pub fn act(app: &mut App, act: Act, step: isize) {
         Act::BackupKeep => change_keep(app, step),
         Act::Backup(file) => backup_menu(app, &file),
 
+        Act::BrowseAddons => app.popups.push(Popup::Browse(Browser::default())),
+        Act::UpdateAddons => app.popups.push(Popup::Browse(Browser::for_updates(app.updates()))),
         Act::UploadAddon => app.popups.push(Popup::Upload(UploadPopup::new(UploadKind::Addon))),
         Act::Addon(file) => {
             addon_menu(app, &file);
@@ -452,6 +471,10 @@ fn addon_menu(app: &mut App, file: &str) {
     }
     let label = if addon.enabled { "Disable" } else { "Enable" };
     let mut entries = vec![];
+    if let Some((project, version)) = app.origins.get(file).and_then(|origin| Some((origin.project.clone(), origin.update.as_ref()?))) {
+        let browser = Popup::Browse(Browser::for_updates(vec![project]));
+        entries.push(Entry::new(&format!("Update to {}", printable(version)), Choice::Open(Box::new(browser))));
+    }
     if app.snapshot.phase == Phase::Stopped {
         let command = Command::SetAddonEnabled { file: file.into(), enabled: !addon.enabled };
         entries.push(Entry::new(label, Choice::Send(command)));
