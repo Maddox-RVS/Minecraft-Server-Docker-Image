@@ -483,6 +483,10 @@ impl App {
                 if let Some(index) = focused.and_then(|act| tabs::items(self).iter().position(|item| *item == act)) {
                     self.focus[self.tab as usize] = index;
                 }
+                // Someone else can switch to Vanilla in the meantime
+                if !Tab::shown(tabs::jar_type(self)).contains(&self.tab) {
+                    self.tab = Tab::Server;
+                }
                 self.clamp_focus();
                 popup_step(self, |popup, app| popup.on_update(app));
             }
@@ -626,10 +630,14 @@ impl App {
             KeyCode::Tab | KeyCode::BackTab if self.tab == Tab::Console && !self.console.input.is_empty() => {
                 self.complete(if key.code == KeyCode::Tab { 1 } else { -1 });
             }
-            KeyCode::Tab => self.open_tab(self.tab.next(1)),
-            KeyCode::BackTab => self.open_tab(self.tab.next(-1)),
+            KeyCode::Tab => self.open_tab(self.tab.next(1, tabs::jar_type(self))),
+            KeyCode::BackTab => self.open_tab(self.tab.next(-1, tabs::jar_type(self))),
             code if self.tab == Tab::Console => self.on_console_key(code),
-            KeyCode::Char(digit @ '1'..='8') => self.open_tab(Tab::ALL[digit as usize - '1' as usize]),
+            KeyCode::Char(digit @ '1'..='8') => {
+                if let Some(tab) = Tab::shown(tabs::jar_type(self)).get(digit as usize - '1' as usize) {
+                    self.open_tab(*tab);
+                }
+            }
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Up | KeyCode::Char('k') => self.move_focus(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_focus(1),

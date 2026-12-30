@@ -54,9 +54,17 @@ impl Tab {
         Tab::Diagnostics,
     ];
 
-    /// Returns the tab that is `step` places further, wrapping around at the ends.
-    pub fn next(self, step: isize) -> Tab {
-        Self::ALL[(self as isize + step).rem_euclid(Self::ALL.len() as isize) as usize]
+    /// Returns the tabs that a jar type has. Vanilla has no [`Tab::Addons`].
+    pub fn shown(jar_type: JarType) -> Vec<Tab> {
+        Self::ALL.into_iter().filter(|tab| *tab != Tab::Addons || addons::folder(jar_type).is_some()).collect()
+    }
+
+    /// Returns the tab that is `step` places further among those of a jar type, wrapping around at
+    /// the ends.
+    pub fn next(self, step: isize, jar_type: JarType) -> Tab {
+        let shown = Self::shown(jar_type);
+        let index = shown.iter().position(|tab| *tab == self).unwrap_or(0);
+        shown[(index as isize + step).rem_euclid(shown.len() as isize) as usize]
     }
 
     /// Returns the name to show, which depends on the jar type for [`Tab::Addons`].
