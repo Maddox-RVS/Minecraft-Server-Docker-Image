@@ -1,158 +1,86 @@
-# ----------------------------
-# Use base ubuntu 24.04 image
-# ----------------------------
+# Build the server manager here, so it always matches the processor it runs on. This Debian release
+# is older than the Ubuntu below, which the finished program needs to run there.
+FROM rust:1-trixie AS builder
+ARG TARGETARCH TARGETVARIANT
+WORKDIR /build
+COPY mcserv/Cargo.toml mcserv/Cargo.lock ./
+COPY mcserv/src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked --mount=type=cache,id=mcserv-target-${TARGETARCH}${TARGETVARIANT},target=/build/target \
+    cargo build --release --locked && cp target/release/mcserv /usr/local/bin/mcserv
 
-FROM ubuntu:24.04
+# Base image
+FROM ubuntu:latest
 
-# ----------------------------
+# No interactive prompts
+ENV DEBIAN_FRONTEND=noninteractive
 
-# --------------------------
-# Install required packages
-# --------------------------
-
+# Update container
 RUN apt update && apt upgrade -y
-RUN apt install -y \
-	sudo \
-    openssh-server \
-    vim \
-    neofetch \
-    htop \
-    python3 \
-    tmux \
-    curl \
-    build-essential
 
-COPY --from=itzg/minecraft-server /usr/local/bin/rcon-cli /usr/bin/rcon-cli
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+# Install dependencies
+RUN apt install -y sudo
+RUN apt install -y openssh-server
+RUN apt install -y fastfetch
+RUN apt install -y btop
+RUN apt install -y vim
+RUN apt install -y tmux
+RUN apt install -y curl
+RUN apt install -y wget
+RUN apt install -y apt-transport-https
+RUN apt install -y gpg
+RUN apt install -y ca-certificates
 
-# --------------------------
-
-# -------------------------------
-# Copy and set entrypoint script
-# -------------------------------
-
-COPY scripts/entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
-ENTRYPOINT ["/entrypoint.sh"]
-
-# -------------------------------
-
-# ----------------------------------------------------
-# Create a new user 'mcadmin' and set as default user
-# ----------------------------------------------------
-
+# Create mcadmin user (the base image's own user would be in the way of matching your user ID)
+RUN userdel -r ubuntu 2>/dev/null || true
 RUN useradd -m -s /bin/bash -G sudo mcadmin
 RUN echo "mcadmin:mcadmin" | chpasswd
 RUN chown -R mcadmin:mcadmin /home/mcadmin
 RUN echo "mcadmin ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
-WORKDIR /home/mcadmin
 
-# ----------------------------------------------------
+# Install termin java SDK versions 8, 17, 21, and 25
+RUN wget -qO - https://packages.adoptium.net/artifactory/api/gpg/key/public > /tmp/adoptium.key
+RUN gpg --dearmor < /tmp/adoptium.key > /etc/apt/trusted.gpg.d/adoptium.gpg
+RUN rm /tmp/adoptium.key
+RUN . /etc/os-release && echo "deb https://packages.adoptium.net/artifactory/deb ${VERSION_CODENAME} main" > /etc/apt/sources.list.d/adoptium.list
+RUN sudo apt update
+# Not every processor type has every Temurin version. Ubuntu's own packages fill the gaps, and a
+# version that neither has is left out.
+RUN set -e; for version in 8 17 21 25; do \
+        for package in temurin-$version-jdk openjdk-$version-jre-headless none; do \
+            if [ $package = none ]; then echo "Java $version isn't available for this processor"; \
+            elif apt-get install --simulate $package > /dev/null 2>&1; then apt install -y $package; break; fi; \
+        done; \
+    done; \
+    ls /usr/lib/jvm/*/bin/java
+RUN rm -rf /var/lib/apt/lists/*
 
-# --------------------------
-# Set enviornment variables
-# --------------------------
+# Accented letters and symbols work everywhere
+ENV LANG=C.UTF-8
 
-ENV HOSTNAME=mcserv
-ENV HOME=/home/mcadmin
+# Copy essential config files
+COPY /configs/bash/.bashrc /home/mcadmin/.bashrc
+RUN sudo chown mcadmin:mcadmin /home/mcadmin/.bashrc
 
-# --------------------------
+COPY /configs/fastfetch/config.jsonc /home/mcadmin/.config/fastfetch/config.jsonc
+COPY /configs/fastfetch/minecraft_logo.ansi /home/mcadmin/.config/fastfetch/minecraft_logo.ansi
+RUN sudo chown -R mcadmin:mcadmin /home/mcadmin/.config
 
-# -----------------------------------------------------------
-# Install Java (JDK version 21 from 3rd party vendor temurin
-# -----------------------------------------------------------
+# Setup skeleton server, both folders are volumes on the host
+RUN install -d -o mcadmin -g mcadmin /home/mcadmin/mcserver /home/mcadmin/backups
+WORKDIR /home/mcadmin/mcserver
 
-RUN apt install -y wget gnupg software-properties-common
-RUN wget -qO - https://packages.adoptium.net/artifactory/api/gpg/key/public | gpg --dearmor -o /usr/share/keyrings/adoptium.gpg
-RUN echo "deb [signed-by=/usr/share/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb noble main" | tee /etc/apt/sources.list.d/adoptium.list
-RUN apt update
-RUN apt install -y temurin-21-jdk
+# File transfers get their own login, which shares mcadmin's user ID so both can manage the files.
+# The folder around upload and download belongs to root, so neither can be renamed or removed.
+RUN useradd -M -o -u "$(id -u mcadmin)" -g mcadmin -d / -s /usr/sbin/nologin files
+RUN install -d -m 755 /srv/transfer
+RUN install -d -o mcadmin -g mcadmin /srv/transfer/upload /srv/transfer/download
 
-# -----------------------------------------------------------
+# Configure SSH
+COPY /configs/ssh/00-mcserv.conf /etc/ssh/sshd_config.d/00-mcserv.conf
+RUN mkdir -p /run/sshd && /usr/sbin/sshd -t
 
-# -------------------------------------------
-# Setup Minecraft server for version 1.21.11
-# -------------------------------------------
+# Copy server manager and what starts it
+COPY --from=builder /usr/local/bin/mcserv /usr/local/bin/mcserv
+COPY --chmod=755 /configs/container/entrypoint.sh /configs/container/add-key /usr/local/bin/
 
-RUN mkdir minecraft_server
-COPY mc_serv/server.jar /home/mcadmin/minecraft_server
-COPY scripts/start.sh /home/mcadmin/minecraft_server
-COPY mc_serv/server.properties /home/mcadmin
-COPY mc_serv/eula.txt /home/mcadmin
-RUN mkdir minecraft_server/backups
-COPY scripts/start_scheduled_backups.sh /home/mcadmin/minecraft_server/start_scheduled_backups.sh
-RUN chmod +x /home/mcadmin/minecraft_server/start_scheduled_backups.sh
-
-# -------------------------------------------
-
-# ----------------------------
-# Configure Container for SSH
-# ----------------------------
-
-COPY configs/sshd_config /etc/ssh/sshd_config
-
-# ----------------------------
-
-# --------------
-# Configure Vim
-# --------------
-
-COPY configs/vim_config /home/mcadmin/.vimrc
-
-# --------------
-
-# -------------------
-# Configure neofetch
-# -------------------
-
-COPY scripts/neofetch/neofetch_custom.py /neofetch_custom.py
-COPY scripts/neofetch/minecraft_logo.ansi /minecraft_logo.ansi
-COPY configs/neofetch_config /home/mcadmin/.config/neofetch/config.conf
-
-# -------------------
-
-# ---------------
-# Configure tmux
-# ---------------
-
-COPY configs/tmux_config /home/mcadmin/.tmux.conf
-COPY scripts/start_minecraft_server.sh /home/mcadmin/minecraft_server/start_minecraft_server.sh
-RUN chmod +x /home/mcadmin/minecraft_server/start_minecraft_server.sh
-COPY scripts/stop_minecraft_server.sh /home/mcadmin/minecraft_server/stop_minecraft_server.sh
-RUN chmod +x /home/mcadmin/minecraft_server/stop_minecraft_server.sh
-
-# ---------------
-
-# ------------------
-# Configure .bashrc
-# ------------------
-
-RUN echo "\n" >> /home/mcadmin/.bashrc
-RUN echo "# Run neofetch on bash startup" >> /home/mcadmin/.bashrc
-RUN echo "python3 /neofetch_custom.py /minecraft_logo.ansi --txtclr 173 216 230" >> /home/mcadmin/.bashrc
-RUN echo "\n" >> /home/mcadmin/.bashrc
-
-# ------------------
-
-# --------------------------------
-# Copy and setup servmgr cli-tool
-# --------------------------------
-
-COPY servmgr/target/debug/servmgr /usr/local/bin/servmgr
-RUN chmod +x /usr/local/bin/servmgr
-
-# --------------------------------
-
-# --------------------------------
-# Documentation for exposed ports
-# --------------------------------
-
-EXPOSE 25565
-EXPOSE 25575
-EXPOSE 22
-
-# --------------------------------
-
-
-RUN chown -R mcadmin:mcadmin /home/mcadmin/minecraft_server
-USER mcadmin
+CMD ["/usr/local/bin/entrypoint.sh"]

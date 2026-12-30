@@ -1,2 +1,7 @@
-# Ignore /target directory in servmgr rust project
-/servmgr/target/
+# Rust build output
+target/
+
+# Your server's data and settings
+/mcserver/
+/backups/
+/.env
