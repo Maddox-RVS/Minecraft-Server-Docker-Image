@@ -139,9 +139,9 @@ impl Service {
             }
             Command::InstallAddons(releases) => self.begin_install(releases),
             Command::DeleteAddon(file) => {
-                addons::delete(self.jar_type()?, &file)?;
-                self.note_change();
-                Ok(())
+                let _job = self.claim("Deleting an add-on", Needs::Both)?;
+                ensure!(!session::is_running(), "stop the server first");
+                addons::delete(self.jar_type()?, &file)
             }
             Command::SetProperty { key, value } => self.set_property(&key, value),
         }
@@ -195,8 +195,9 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// Returns an error if there are add-ons and `clear_addons` is not set, another job holds the
-    /// side slot, the config cannot be saved, or an add-on cannot be deleted.
+    /// Returns an error if there are add-ons and `clear_addons` is not set or the server is not
+    /// off, another job holds the side slot, the config cannot be saved, or an add-on cannot be
+    /// deleted.
     fn switch(&self, jar_type: JarType, version: String, clear_addons: bool) -> Result<()> {
         let target = self.target()?;
         if target.jar_type == jar_type && target.version == version {
@@ -204,7 +205,15 @@ impl Service {
         }
         // Keeps add-ons for the old version from being installed in the meantime
         let _job = self.claim("Switching the version", Needs::Side)?;
-        ensure!(clear_addons || addons::count() == 0, "this deletes all plugins and mods, so it has to be confirmed first");
+        // Keeps the server from starting while its add-ons are deleted
+        let _main_job = if addons::count() > 0 {
+            ensure!(clear_addons, "this deletes all plugins and mods, so it has to be confirmed first");
+            let job = self.claim("Switching the version", Needs::Main)?;
+            ensure!(!session::is_running(), "stop the server first, because this deletes all plugins and mods");
+            Some(job)
+        } else {
+            None
+        };
         let name = format!("{jar_type} {version}");
         self.change_config(|config| {
             config.server.jar_type = jar_type;
@@ -212,7 +221,6 @@ impl Service {
         })?;
         let count = addons::clear().context("the version was changed, but not all plugins and mods could be deleted")?;
         if count > 0 {
-            self.note_change();
             self.say(Tone::Good, format!("Switched to {name} and deleted the old plugins and mods ({count})"));
         }
         Ok(())

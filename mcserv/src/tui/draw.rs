@@ -1247,6 +1247,18 @@ mod tests {
     fn switching_the_version_warns_about_addons() {
         let mut app = app();
         app.snapshot.addon_count = 3;
+        // Nothing can be deleted while the server runs
+        tabs::act(&mut app, Act::JarType, 0);
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        assert!(render(&mut app, 64, 20).contains("Stop the server first"));
+        press(&mut app, &[KeyCode::Esc]);
+        tabs::act(&mut app, Act::Version, 0);
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        assert!(render(&mut app, 64, 20).contains("Stop the server first"));
+        press(&mut app, &[KeyCode::Esc]);
+        assert!(app.popups.is_empty() && app.last_sent.is_none());
+
+        app.snapshot.phase = Phase::Stopped;
         tabs::act(&mut app, Act::JarType, 0);
         press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
         let screen = render(&mut app, 64, 20);
