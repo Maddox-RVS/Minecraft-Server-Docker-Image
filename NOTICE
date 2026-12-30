@@ -1,0 +1,20 @@
+Minecraft Server Docker Image
+Copyright (C) 2025-2026 Maddox-RVS (https://github.com/Maddox-RVS)
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License, version 3, as published by the
+Free Software Foundation. The license is in the file LICENSE.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+ADDITIONAL TERM UNDER SECTION 7(b) OF THE GNU GENERAL PUBLIC LICENSE, VERSION 3
+
+If you convey this program or a work based on it, you must preserve this notice
+and the following author attribution, and show the attribution prominently in
+the README of your project, or in its main documentation if it has no README:
+
+    Based on Minecraft Server Docker Image by Maddox-RVS
+    (https://github.com/Maddox-RVS)
+    https://github.com/Maddox-RVS/Minecraft-Server-Docker-Image
