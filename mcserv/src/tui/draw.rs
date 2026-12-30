@@ -807,7 +807,7 @@ fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
     }
     let (common, advanced) = tabs::settings(app);
     let item = |(key, _): &(String, String)| Line::Item(Act::Property(key.clone()));
-    let mut lines = vec![Line::Heading("Daily restarts".into()), Line::Item(Act::RestartTimes), Line::Gap, Line::Heading("Common".into())];
+    let mut lines = vec![Line::Heading("Daily restarts".into()), Line::Item(Act::RestartTimes), Line::Gap, Line::Heading("Common".into()), Line::Item(Act::Icon)];
     lines.extend(common.into_iter().map(item));
     if !advanced.is_empty() {
         lines.extend([Line::Gap, Line::Item(Act::Advanced)]);
@@ -819,6 +819,18 @@ fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
         let key = match act {
             Act::Property(key) => key,
             Act::RestartTimes => return draw_restart_times(app, buffer, line, focused),
+            Act::Icon => {
+                let x = line.x + 25.min(line.width / 2);
+                let (value, color) = match () {
+                    _ if !tabs::has_icons(app) => ("Needs Minecraft 1.7", FAINT),
+                    _ if app.snapshot.has_icon => ("Set", TEXT),
+                    _ if focused => ("None, Enter to add", FAINT),
+                    _ => ("None", FAINT),
+                };
+                text(buffer, line.x + 2, line.y, 20, "Server icon", if focused { TEXT } else { MUTED }, focused);
+                text(buffer, x, line.y, line.right().saturating_sub(x + 2), value, color, false);
+                return;
+            }
             _ => {
                 let arrow = if app.advanced_open { "▼" } else { "▶" };
                 text(buffer, line.x + 2, line.y, 40, &format!("Advanced {arrow}"), GOLD, true);
@@ -1629,6 +1641,35 @@ mod tests {
         // Without suggestions, the history is available
         check(&mut app, &[Esc, Char('/'), Char('x'), Up], "list");
         check(&mut app, &[Down], "/x");
+    }
+
+    #[test]
+    fn server_icons_have_a_menu() {
+        let mut app = app();
+        app.tab = Tab::Settings;
+        press(&mut app, &[KeyCode::Down]);
+        assert!(render(&mut app, 64, 20).contains("None, Enter to add"));
+        press(&mut app, &[KeyCode::Enter]);
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("Upload a picture") && !screen.contains("Remove the icon"), "{screen}");
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        app.on_paste("example.com/a.png");
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(render(&mut app, 64, 20).contains("starts with https://") && app.last_sent.is_none());
+        press(&mut app, &[KeyCode::Home]);
+        app.on_paste("https://");
+        press(&mut app, &[KeyCode::Enter]);
+        let command = Command::UseIcon("https://example.com/a.png".into());
+        assert_eq!(app.last_sent, Some(command.clone()));
+        app.on_message(Message::Done(command, Ok(())));
+        assert!(app.popups.is_empty());
+
+        app.snapshot.has_icon = true;
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(render(&mut app, 64, 20).contains("Remove the icon"));
+        press(&mut app, &[KeyCode::Enter]);
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("Upload a server icon") && screen.contains("WebP"), "{screen}");
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::protocol::{Command, Phase, Tone};
 use crate::provisioner::cfgmaker::JarType;
 use crate::provisioner::jarinstaller;
 use crate::schedule::ClockTime;
+use crate::server::icon::{self, Icon};
 use crate::server::pack::Link;
 use crate::server::players::{self, List};
 use crate::server::{properties, server_dir, session, state_dir};
@@ -145,6 +146,16 @@ impl Service {
                 let properties = self.state().snapshot.properties.clone();
                 let link = properties::get(&properties, "resource-pack").and_then(Link::parse);
                 self.use_pack(&address, &link.context("there is no uploaded resource pack")?.checksum)
+            }
+            Command::UseIcon(link) => {
+                self.use_icon(&Icon::download(&link)?)?;
+                self.say(Tone::Good, "Changed the server icon");
+                Ok(())
+            }
+            Command::RemoveIcon => {
+                icon::remove()?;
+                self.note_change();
+                Ok(())
             }
             Command::UseResourcePack(project) => self.use_modrinth_pack(&project),
             Command::CancelImport => {

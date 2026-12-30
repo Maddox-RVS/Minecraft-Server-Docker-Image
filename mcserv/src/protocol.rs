@@ -226,6 +226,10 @@ pub enum Command {
     SetPackAddress(String),
     /// Lets players download the resource pack with this project identifier from Modrinth.
     UseResourcePack(String),
+    /// Makes the server's icon from the picture that this link leads to.
+    UseIcon(String),
+    /// Removes the server's icon.
+    RemoveIcon,
     /// Discards the outcome of the last check and keeps the upload.
     CancelImport,
     /// Deletes an upload.
@@ -285,6 +289,8 @@ pub enum UploadKind {
     ResourcePack,
     /// A data pack, as a zip file or a folder.
     DataPack,
+    /// A picture for the server's icon.
+    Icon,
 }
 
 /// The state of the Minecraft server.
@@ -355,7 +361,7 @@ pub struct Review {
     /// The name of the upload.
     pub upload: String,
     /// The suggested name for a world, the name and version of an add-on or the number of
-    /// them, or the suggested address for a resource pack.
+    /// them, the suggested address for a resource pack, or the name of any other file.
     pub name: String,
     /// Remarks to show before the import.
     pub notes: Vec<String>,
@@ -421,6 +427,8 @@ pub struct Snapshot {
     pub next_restart: Option<u64>,
     /// The current time and time zone of the service, which the times of day refer to.
     pub clock: String,
+    /// Whether the server has an icon.
+    pub has_icon: bool,
     /// The installed plugins or mods.
     pub addons: Vec<Addon>,
     /// The number of installed plugins and mods, including those of other jar types.

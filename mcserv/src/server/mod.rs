@@ -1,6 +1,7 @@
 //! The Minecraft server's files, process, console and network status.
 
 pub mod java;
+pub mod icon;
 pub mod level;
 pub mod log;
 pub mod log4shell;
