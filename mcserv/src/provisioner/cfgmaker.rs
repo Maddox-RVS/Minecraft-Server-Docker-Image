@@ -22,6 +22,9 @@ pub struct Config {
     /// The settings for automatic backups.
     #[serde(default)]
     pub backups: BackupConfig,
+    /// The settings for daily restarts.
+    #[serde(default)]
+    pub restarts: RestartConfig,
 }
 
 /// A kind of server software in a specific version.
@@ -54,6 +57,14 @@ pub struct BackupConfig {
     pub times: Vec<ClockTime>,
     /// The number of backups to keep per world.
     pub keep: usize,
+}
+
+/// When to restart the server.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RestartConfig {
+    /// The times of day to restart at, in order. Daily restarts are off if there are none.
+    pub times: Vec<ClockTime>,
 }
 
 impl Default for BackupConfig {
@@ -121,7 +132,7 @@ pub fn config_path() -> Result<PathBuf> {
 
 /// Reads the settings file, or returns `None` if it does not exist.
 ///
-/// The number of backups to keep is raised to 1 if it is lower, and the backup times are sorted.
+/// The number of backups to keep is raised to 1 if it is lower, and the times are sorted.
 ///
 /// # Errors
 ///
@@ -135,8 +146,10 @@ pub fn load_config() -> Result<Option<Config>> {
     let mut config: Config =
         toml::from_str(&text).with_context(|| format!("invalid config in {}", path.display()))?;
     config.backups.keep = config.backups.keep.max(1);
-    config.backups.times.sort();
-    config.backups.times.dedup();
+    for times in [&mut config.backups.times, &mut config.restarts.times] {
+        times.sort();
+        times.dedup();
+    }
     Ok(Some(config))
 }
 
@@ -160,6 +173,7 @@ pub fn generate_config(versions: &[Version]) -> Result<Config> {
         server: ServerConfig { version: latest.id.clone(), jar_type: JarType::Vanilla },
         snapshots: SnapshotConfig::default(),
         backups: BackupConfig::default(),
+        restarts: RestartConfig::default(),
     };
     save_config(&config)?;
     Ok(config)

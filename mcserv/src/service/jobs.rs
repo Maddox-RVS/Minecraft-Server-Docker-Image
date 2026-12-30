@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde_json::json;
 
 use super::{Checked, Service, monitor};
 use crate::addons;
@@ -22,9 +23,9 @@ use crate::provisioner::cfgmaker::{self, Config, JarType, ServerConfig};
 use crate::provisioner::jarinstaller::{self, InstalledJar};
 use crate::provisioner::{find_download, paper};
 use crate::server::log::{self, LogFollower};
-use crate::server::pack::{self, Link};
+use crate::server::pack::{self, Link, PackKind};
 use crate::server::{copy_file, java, log4shell, properties, server_dir, session, state_dir, transfer_dir, write_file};
-use crate::worlds::{self, LastUsed, archive, backups, import};
+use crate::worlds::{self, LastUsed, archive, backups, import, packs};
 
 /// How long the server can take to stop.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -32,6 +33,9 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(120);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a backup waits for the server to stop writing to the world.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The end of a message about data packs that a reload does not apply completely.
+pub const RESTART_HINT: &str = ". Restart the server to apply all of it.";
 
 /// The slots that a job takes up.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -610,22 +614,35 @@ impl Service {
 
     /// Shows the players online a message about a backup in the game's chat.
     ///
-    /// The message must not contain quotes or backslashes. Versions before 1.7 show it without
-    /// colors.
-    ///
     /// # Errors
     ///
     /// Returns an error if the server's console cannot be reached.
     fn announce(&self, message: &str, color: &str) -> Result<()> {
+        self.tell("Backup", &[(message.into(), color)])
+    }
+
+    /// Shows the players online a message in the game's chat, as texts with their colors.
+    ///
+    /// `label` is shown in brackets before it. Versions before 1.7 show the message without colors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server's console cannot be reached.
+    pub fn tell(&self, label: &str, message: &[(String, &str)]) -> Result<()> {
         if self.state().online.is_empty() {
             return Ok(()); // "tellraw" complains if there is nobody to tell
         }
         if self.installed_released().as_str() < "2013-10-22" {
-            return session::send(&format!("say {message}"));
+            let text: String = message.iter().map(|(text, _)| text.as_str()).collect();
+            return session::send(&format!("say {text}"));
         }
-        session::send(&format!(
-            r#"tellraw @a {{"text":"","extra":[{{"text":"[","color":"dark_gray"}},{{"text":"Backup","color":"gold","bold":true}},{{"text":"] ","color":"dark_gray"}},{{"text":"{message}","color":"{color}"}}]}}"#
-        ))
+        let mut parts = vec![
+            json!({ "text": "[", "color": "dark_gray" }),
+            json!({ "text": label, "color": "gold", "bold": true }),
+            json!({ "text": "] ", "color": "dark_gray" }),
+        ];
+        parts.extend(message.iter().map(|(text, color)| json!({ "text": text, "color": color })));
+        session::send(&format!("tellraw @a {}", json!({ "text": "", "extra": parts })))
     }
 
     /// Returns whether a world can be packed.
@@ -852,7 +869,15 @@ impl Service {
                     let (name, notes) = describe_bundle(&bundle, &path, jar_type);
                     (name, notes, Checked::Addons(bundle, path))
                 }),
-                UploadKind::ResourcePack => pack::open(&path, |done, total| job.progress(done, total)).map(|(file, staging)| {
+                UploadKind::DataPack => pack::open(&path, PackKind::Data, |done, total| job.progress(done, total)).map(|(file, staging)| {
+                    let mut name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    if staging.is_some() {
+                        name.push_str(".zip");
+                    }
+                    let label = name.trim_end_matches(".zip").to_string();
+                    (label, vec![], Checked::DataPack { file, name, staging, upload: path })
+                }),
+                UploadKind::ResourcePack => pack::open(&path, PackKind::Resource, |done, total| job.progress(done, total)).map(|(file, staging)| {
                     let properties = service.state().snapshot.properties.clone();
                     let link = properties::get(&properties, "resource-pack").and_then(Link::parse);
                     let port = pack_port();
@@ -905,14 +930,14 @@ impl Service {
 
     /// Imports the checked upload and removes it from the upload folder.
     ///
-    /// `name` is the name for a world or the address for a resource pack, and is ignored for an
-    /// add-on. The checked upload stays available after a failure.
+    /// `name` is the name for a world, the address for a resource pack or the world for a data pack,
+    /// and is ignored for an add-on. The checked upload stays available after a failure.
     ///
     /// # Errors
     ///
     /// Returns an error if nothing is checked, another job holds the side slot, the name is not
     /// allowed or taken, or a file cannot be moved. Add-ons are also refused while the server is
-    /// not off.
+    /// not off, and data packs while it starts or stops.
     pub fn import(&self, name: &str) -> Result<()> {
         let job = self.claim("Importing", Needs::Side)?;
         let checked = self.state().checked.take().context("there's nothing to import")?;
@@ -940,6 +965,14 @@ impl Service {
                 };
                 Ok((format!("Installed {what}"), upload))
             })(),
+            Checked::DataPack { file, name: pack, staging, upload } => (|| {
+                // Keeps the server from starting or stopping while its world changes
+                let _main_job = self.claim("Importing", Needs::Main)?;
+                packs::install(file, pack, name, staging.is_some())?;
+                let restart = self.reload_packs(name, "Added", std::slice::from_ref(pack), packs::needs_restart(file))?;
+                let end = if restart { RESTART_HINT } else { "" };
+                Ok((format!("Added {} to \"{name}\"{end}", packs::label(pack)), upload))
+            })(),
             Checked::ResourcePack { file, upload, .. } => pack::check_address(name)
                 .and_then(|()| pack::install(file))
                 .and_then(|checksum| self.use_pack(name, &checksum))
@@ -963,22 +996,60 @@ impl Service {
         }
     }
 
-    /// Installs versions of add-ons from Modrinth in the background.
+    /// Makes a running server use the changed data packs of a world, and tells the players.
+    ///
+    /// `change` is what happened to the files, such as `Added`. `partly` tells that a reload does not
+    /// apply everything in them. Returns whether the server has to restart, which is never the case
+    /// if it is not using the world.
     ///
     /// # Errors
     ///
-    /// Returns an error if the server is running or another job is in progress.
-    pub fn begin_install(self: &Arc<Self>, releases: Vec<String>) -> Result<()> {
-        ensure!(!session::is_running(), "stop the server first");
+    /// Returns an error if the active world is not known or the server's console cannot be reached.
+    pub fn reload_packs(&self, world: &str, change: &str, files: &[String], partly: bool) -> Result<bool> {
+        if !session::is_running() || self.active_world()? != world {
+            return Ok(false);
+        }
+        // The files are for the selected version, which the running server may not have yet
+        let selected = self.state().config.as_ref().map(|config| config.server.clone());
+        if launched() != selected {
+            self.note_change();
+            return Ok(true);
+        }
+        let names: Vec<&str> = files.iter().map(|file| packs::label(file)).collect();
+        let (color, end) = match change {
+            "Removed" => ("red", "from the server, reloading..."),
+            "Disabled" => ("red", "on the server, reloading..."),
+            _ => ("green", "on the server, reloading..."),
+        };
+        let what = if files.len() == 1 { "datapack" } else { "datapacks" };
+        let parts = [(format!("{change} "), color), (names.join(", "), "aqua"), (format!(" {what} {end}"), "gray")];
+        self.tell("Datapacks", &parts)?;
+        // Paper's own "reload" also restarts plugins, which many of them don't survive
+        let is_paper = selected.is_some_and(|server| server.jar_type == JarType::Paper);
+        session::send(if is_paper { "minecraft:reload" } else { "reload" })?;
+        if partly {
+            self.note_change();
+        }
+        Ok(partly)
+    }
+
+    /// Installs versions of add-ons, or of data packs for a `world`, from Modrinth in the background.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another job is in progress, or the server is running and `world` is
+    /// `None`.
+    pub fn begin_install(self: &Arc<Self>, world: Option<String>, releases: Vec<String>) -> Result<()> {
+        ensure!(world.is_some() || !session::is_running(), "stop the server first");
         self.spawn("Installing", Needs::Both, move |service, job| {
             let staging = archive::new_staging("modrinth")?;
-            let result = service.install_releases(job, &releases, &staging);
+            let result = service.install_releases(job, world.as_deref(), &releases, &staging);
             fs::remove_dir_all(&staging).ok();
             result
         })
     }
 
-    /// Downloads versions of add-ons to a holding folder and installs them.
+    /// Downloads versions of add-ons or data packs to a holding folder and installs them.
     ///
     /// Nothing is installed unless every download is intact and works on the server. Installed
     /// files of the same projects are replaced. Returns the message for the user.
@@ -987,11 +1058,11 @@ impl Service {
     ///
     /// Returns an error if a download or check fails, the container is stopping, or a file cannot
     /// be installed.
-    fn install_releases(&self, job: &Running, releases: &[String], staging: &Path) -> Result<String> {
-        let target = self.target()?;
-        let jar_type = target.jar_type;
+    fn install_releases(&self, job: &Running, world: Option<&str>, releases: &[String], staging: &Path) -> Result<String> {
+        let target = self.target(world)?;
+        let jar_type = self.jar_type()?;
         job.step("Asking Modrinth");
-        let old = self.origins(&target)?;
+        let old = self.origins(world)?;
         let space = |total| archive::ensure_space(staging, total);
         let downloads = modrinth::download(&target, releases, staging, space, |done, total| {
             ensure!(!self.is_stopping(), "the container is stopping");
@@ -1000,22 +1071,45 @@ impl Service {
         })?;
         for download in &downloads {
             let file = download.path.file_name().unwrap_or_default().to_string_lossy();
-            addons::check(&download.path, jar_type).with_context(|| format!("{file} can't be installed"))?;
+            let checked = match world {
+                Some(_) => pack::check(&download.path, PackKind::Data),
+                None => addons::check(&download.path, jar_type).map(|_| ()),
+            };
+            checked.with_context(|| format!("{file} can't be installed"))?;
         }
-        let mut names = vec![];
+        let (mut names, mut files) = (vec![], vec![]);
         for download in &downloads {
             let error = || format!("only {} of {} could be installed", names.len(), downloads.len());
-            let addon = addons::install(&download.path, jar_type, true).with_context(error)?;
-            // A new version can have another name inside, which the installation does not recognize
-            for (file, _) in old.iter().filter(|(file, origin)| origin.project == download.project && **file != addon.file) {
-                if addons::list(jar_type).iter().any(|installed| installed.file == *file) {
-                    addons::delete(jar_type, file)?;
+            let file = download.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let name = match world {
+                Some(world) => {
+                    packs::install(&download.path, &file, world, true).with_context(error)?;
+                    files.push(file.clone());
+                    packs::label(&file).to_string()
+                }
+                None => addons::install(&download.path, jar_type, true).with_context(error)?.name,
+            };
+            // A new version can have another name, which the installation does not recognize
+            for (old_file, _) in old.iter().filter(|(old_file, origin)| origin.project == download.project && **old_file != file) {
+                match world {
+                    Some(world) if packs::list(world).iter().any(|pack| pack.file == *old_file) => packs::delete(world, old_file)?,
+                    None if addons::list(jar_type).iter().any(|addon| addon.file == *old_file) => addons::delete(jar_type, old_file)?,
+                    _ => {}
                 }
             }
-            names.push(addon.name);
+            names.push(name);
+        }
+        let mut end = "";
+        if let Some(world) = world {
+            let updates = downloads.iter().all(|download| old.values().any(|origin| origin.project == download.project));
+            let partly = downloads.iter().any(|download| packs::needs_restart(&download.path));
+            if self.reload_packs(world, if updates { "Updated" } else { "Added" }, &files, partly)? {
+                end = RESTART_HINT;
+            }
         }
         Ok(match &names[..] {
-            [only] => format!("Installed {only}"),
+            [only] => format!("Installed {only}{end}"),
+            all if world.is_some() => format!("Installed {} data packs{end}", all.len()),
             all => format!("Installed {}", addon_count(all.len(), jar_type)),
         })
     }

@@ -43,20 +43,34 @@ pub enum Request {
         /// The start of the command, or an empty string for a list of all commands.
         command: String,
     },
-    /// Searches Modrinth for plugins or mods that work on the server.
+    /// Searches Modrinth for plugins, mods or data packs that work on the server.
     SearchAddons {
+        /// The world to find data packs for, or `None` for plugins or mods.
+        world: Option<String>,
         /// The text to search for, or an empty string for the most popular ones.
         query: String,
         /// Where the results start.
         offset: usize,
     },
-    /// Asks what has to be installed for a choice of plugins or mods.
+    /// Searches Modrinth for resource packs that work with the server's version.
+    SearchResourcePacks {
+        /// The text to search for, or an empty string for the most popular ones.
+        query: String,
+        /// Where the results start.
+        offset: usize,
+    },
+    /// Asks what has to be installed for a choice of plugins, mods or data packs.
     PlanAddons {
+        /// The world to add data packs to, or `None` for plugins or mods.
+        world: Option<String>,
         /// The identifiers of the projects on Modrinth.
         projects: Vec<String>,
     },
-    /// Asks which installed plugins or mods come from Modrinth.
-    AddonOrigins,
+    /// Asks which installed plugins, mods or data packs come from Modrinth.
+    AddonOrigins {
+        /// The world with the data packs, or `None` for plugins or mods.
+        world: Option<String>,
+    },
     /// Asks the service to carry out a command.
     Do(Command),
 }
@@ -86,11 +100,11 @@ pub enum Response {
     Versions(Vec<Version>),
     /// The answer to [`Request::Usage`].
     Usage(Usage),
-    /// The answer to [`Request::SearchAddons`].
+    /// The answer to [`Request::SearchAddons`] and [`Request::SearchResourcePacks`].
     Addons(Page),
     /// The answer to [`Request::PlanAddons`].
     AddonPlan(Plan),
-    /// The answer to [`Request::AddonOrigins`], by the name of the jar file.
+    /// The answer to [`Request::AddonOrigins`], by the name of the file.
     AddonOrigins(HashMap<String, Origin>),
     /// The command was accepted.
     ///
@@ -184,6 +198,10 @@ pub enum Command {
     AddBackupTime(ClockTime),
     /// Removes a time of day for backups.
     RemoveBackupTime(ClockTime),
+    /// Adds a time of day at which the server restarts if it is running.
+    AddRestartTime(ClockTime),
+    /// Removes a time of day for restarts.
+    RemoveRestartTime(ClockTime),
     /// Changes the number of backups to keep per world.
     SetBackupKeep(usize),
     /// Replaces the active world with one of its backups.
@@ -202,16 +220,42 @@ pub enum Command {
     /// Imports the checked upload.
     ///
     /// The text is the name for an imported world, or the address from which players download a
-    /// resource pack. It is ignored for an add-on.
+    /// resource pack, or the world for a data pack. It is ignored for an add-on.
     Import(String),
     /// Changes the address in the link to the uploaded resource pack.
     SetPackAddress(String),
+    /// Lets players download the resource pack with this project identifier from Modrinth.
+    UseResourcePack(String),
     /// Discards the outcome of the last check and keeps the upload.
     CancelImport,
     /// Deletes an upload.
     DeleteUpload(String),
-    /// Installs these versions of plugins or mods from Modrinth while the server is off.
-    InstallAddons(Vec<String>),
+    /// Installs plugins, mods or data packs from Modrinth.
+    ///
+    /// Plugins and mods need the server to be off. A server that uses the world reloads its data
+    /// packs.
+    InstallAddons {
+        /// The world to add data packs to, or `None` for plugins or mods.
+        world: Option<String>,
+        /// The identifiers of the versions.
+        releases: Vec<String>,
+    },
+    /// Enables or disables a data pack of a world. A server that uses the world reloads them.
+    SetPackEnabled {
+        /// The name of the world.
+        world: String,
+        /// The name of the zip file or folder.
+        file: String,
+        /// Whether the world uses it.
+        enabled: bool,
+    },
+    /// Deletes a data pack of a world. A server that uses the world reloads them.
+    DeletePack {
+        /// The name of the world.
+        world: String,
+        /// The name of the zip file or folder.
+        file: String,
+    },
     /// Deletes an installed plugin or mod by its file name while the server is off.
     DeleteAddon(String),
     /// Enables or disables a plugin or mod while the server is off.
@@ -237,8 +281,10 @@ pub enum UploadKind {
     World,
     /// A plugin or a mod, as a jar file.
     Addon,
-    /// A resource pack, as a zip file.
+    /// A resource pack, as a zip file or a folder.
     ResourcePack,
+    /// A data pack, as a zip file or a folder.
+    DataPack,
 }
 
 /// The state of the Minecraft server.
@@ -371,7 +417,9 @@ pub struct Snapshot {
     pub backups: Vec<Backup>,
     /// The seconds until the next automatic backup, or `None` if there are no times for it.
     pub next_backup: Option<u64>,
-    /// The current time and time zone of the service, which the backup times refer to.
+    /// The seconds until the next daily restart, or `None` if there are no times for it.
+    pub next_restart: Option<u64>,
+    /// The current time and time zone of the service, which the times of day refer to.
     pub clock: String,
     /// The installed plugins or mods.
     pub addons: Vec<Addon>,

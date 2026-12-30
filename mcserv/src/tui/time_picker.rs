@@ -20,9 +20,20 @@ const COLUMN_STEP: u16 = 11;
 /// The number of minutes that one step moves.
 const MINUTE_STEP: i8 = 5;
 
+/// What happens at the picked time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Daily {
+    /// A backup of the active world.
+    Backup,
+    /// A restart of the server.
+    Restart,
+}
+
 /// A popup with columns for the hour, the minute, and AM or PM.
 #[derive(Clone)]
 pub struct TimePicker {
+    /// What happens at the picked time.
+    daily: Daily,
     /// The hour, from 1 to 12.
     hour: i8,
     /// The minute, from 0 to 59.
@@ -43,8 +54,9 @@ pub struct TimePicker {
 
 impl TimePicker {
     /// Creates a picker that starts at 4:00 AM.
-    pub fn new() -> Self {
+    pub fn new(daily: Daily) -> Self {
         Self {
+            daily,
             hour: 4,
             minute: 0,
             afternoon: false,
@@ -116,7 +128,11 @@ impl TimePicker {
 
     /// Sends the time to the service.
     fn add(&mut self, app: &mut App) {
-        let command = Command::AddBackupTime(ClockTime::from_halves(self.hour, self.minute, self.afternoon));
+        let time = ClockTime::from_halves(self.hour, self.minute, self.afternoon);
+        let command = match self.daily {
+            Daily::Backup => Command::AddBackupTime(time),
+            Daily::Restart => Command::AddRestartTime(time),
+        };
         self.error = None;
         self.sent = Some(command.clone());
         app.send(command);
@@ -166,7 +182,8 @@ impl TimePicker {
             _ => (format!("It is now {}", app.snapshot.clock), FAINT),
         };
         let lines = wrap(&note.0, 42);
-        let inner = window(buffer, area, 48, 12 + lines.len() as u16, "Back up every day at");
+        let title = if self.daily == Daily::Backup { "Back up every day at" } else { "Restart every day at" };
+        let inner = window(buffer, area, 48, 12 + lines.len() as u16, title);
         let left = inner.x + (inner.width - COLUMN_STEP * (COLUMNS as u16 - 1) - COLUMN_WIDTH) / 2;
         let mut targets = vec![];
         for column in 0..COLUMNS {
@@ -204,7 +221,7 @@ mod tests {
 
     fn picked(keys: &[KeyCode]) -> String {
         let mut app = App::new();
-        let mut picker = TimePicker::new();
+        let mut picker = TimePicker::new(Daily::Backup);
         for key in keys {
             picker.on_key(&mut app, *key);
         }
@@ -235,7 +252,7 @@ mod tests {
     #[test]
     fn cancel_sends_nothing() {
         let mut app = App::new();
-        let mut picker = TimePicker::new();
+        let mut picker = TimePicker::new(Daily::Backup);
         for key in [KeyCode::Tab, KeyCode::Tab, KeyCode::Tab, KeyCode::Left] {
             picker.on_key(&mut app, key);
         }

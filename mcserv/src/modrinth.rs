@@ -1,4 +1,4 @@
-//! Plugins and mods from [Modrinth](https://modrinth.com).
+//! Plugins, mods, data packs and resource packs from [Modrinth](https://modrinth.com).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -19,6 +19,7 @@ use sha1::{Digest, Sha1};
 use crate::provisioner::cfgmaker::JarType;
 use crate::provisioner::http;
 use crate::provisioner::jarinstaller::hex;
+use crate::server::pack;
 
 /// The address of the API.
 const API: &str = "https://api.modrinth.com/v2";
@@ -38,11 +39,22 @@ const MAX_WAIT: Duration = Duration::from_secs(65);
 /// The maximum number of add-ons to install at once, including the ones they need.
 const MAX_INSTALLS: usize = 200;
 
-/// The server that an add-on has to work on.
+/// What to look for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Content {
+    /// Plugins or mods for this kind of server software.
+    Addons(JarType),
+    /// Data packs, which work with every kind of server software.
+    DataPacks,
+    /// Resource packs, which players download from Modrinth.
+    ResourcePacks,
+}
+
+/// What to look for, and the version it has to work with.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Target {
-    /// The kind of server software.
-    pub jar_type: JarType,
+    /// What to look for.
+    pub content: Content,
     /// The Minecraft version.
     pub version: String,
 }
@@ -54,12 +66,29 @@ impl Target {
     ///
     /// # Errors
     ///
-    /// Returns an error for [`JarType::Vanilla`], which has no add-ons.
+    /// Returns an error for add-ons of [`JarType::Vanilla`], which has none.
     fn loaders(&self) -> Result<&'static [&'static str]> {
-        match self.jar_type {
-            JarType::Vanilla => bail!("vanilla servers can't use plugins or mods"),
-            JarType::Paper => Ok(&["paper", "spigot", "bukkit"]),
-            JarType::Fabric => Ok(&["fabric"]),
+        match self.content {
+            Content::DataPacks => Ok(&["datapack"]),
+            Content::ResourcePacks => Ok(&["minecraft"]),
+            Content::Addons(JarType::Vanilla) => bail!("vanilla servers can't use plugins or mods"),
+            Content::Addons(JarType::Paper) => Ok(&["paper", "spigot", "bukkit"]),
+            Content::Addons(JarType::Fabric) => Ok(&["fabric"]),
+        }
+    }
+
+    /// Returns the end of the names of usable files.
+    fn extension(&self) -> &'static str {
+        if matches!(self.content, Content::Addons(_)) { ".jar" } else { ".zip" }
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self.content {
+            Content::Addons(jar_type) => write!(formatter, "{jar_type} {}", self.version),
+            Content::DataPacks => write!(formatter, "Minecraft {} as a data pack", self.version),
+            Content::ResourcePacks => write!(formatter, "Minecraft {} as a resource pack", self.version),
         }
     }
 }
@@ -122,7 +151,7 @@ pub struct Plan {
     pub warnings: Vec<String>,
 }
 
-/// Where an installed jar comes from.
+/// Where an installed file comes from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Origin {
     /// The identifier of the project.
@@ -131,7 +160,7 @@ pub struct Origin {
     pub update: Option<String>,
 }
 
-/// An installed jar, as [`Catalog::plan`] needs it.
+/// An installed file, as [`Catalog::plan`] needs it.
 pub struct Installed {
     /// The identifier of its project.
     pub project: String,
@@ -145,6 +174,34 @@ pub struct Download {
     pub path: PathBuf,
     /// The identifier of its project.
     pub project: String,
+}
+
+/// A resource pack that players can download from Modrinth.
+pub struct PackLink {
+    /// The name.
+    pub title: String,
+    /// The address of the file.
+    pub url: String,
+    /// The SHA-1 checksum of the file.
+    pub sha1: String,
+    /// The names of the mods or packs that a player needs for it.
+    pub needs: Vec<String>,
+}
+
+/// Splits the address of a file on Modrinth into the identifier of the project and the file's name.
+///
+/// Returns `None` for any other address.
+pub fn split_link(url: &str) -> Option<(&str, String)> {
+    let mut parts = url.strip_prefix(FILES)?.strip_prefix("data/")?.split('/');
+    let (project, file) = (parts.next()?, parts.next_back()?);
+    let mut bytes = vec![];
+    let mut rest = file.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let code = tail.get(..2).filter(|_| *first == b'%').and_then(|digits| u8::from_str_radix(str::from_utf8(digits).ok()?, 16).ok());
+        bytes.push(code.unwrap_or(*first));
+        rest = if code.is_some() { &tail[2..] } else { tail };
+    }
+    Some((project, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// A version of a project.
@@ -162,10 +219,6 @@ struct Release {
     for_servers: bool,
     /// When it was published, in a format that sorts by time.
     published: String,
-    /// The Minecraft versions it is made for.
-    versions: Vec<String>,
-    /// The loaders it is made for.
-    loaders: Vec<String>,
     /// The name of the file.
     file: String,
     /// The address of the file.
@@ -192,17 +245,27 @@ enum Need {
 impl Release {
     /// Reads a version from the API's answer.
     ///
-    /// Returns `None` if it has no usable file, or only works in the game and not on a server.
-    fn read(value: &Value) -> Option<Self> {
+    /// Returns `None` if it does not fit the target or has no usable file. That includes add-ons that
+    /// only work in the game and not on a server, and resource packs that are too big for Minecraft.
+    fn read(value: &Value, target: &Target) -> Option<Self> {
         let text = |value: &Value| Some(value.as_str()?.to_string());
         let texts = |value: &Value| value.as_array().into_iter().flatten().filter_map(text).collect::<Vec<_>>();
         let environment = value["environment"].as_str().unwrap_or_default();
-        if matches!(environment, "client_only" | "singleplayer_only") {
+        let is_resource_pack = target.content == Content::ResourcePacks;
+        if !is_resource_pack && matches!(environment, "client_only" | "singleplayer_only") {
             return None;
         }
-        let files: Vec<&Value> = value["files"].as_array()?.iter().collect();
+        let (versions, loaders) = (texts(&value["game_versions"]), texts(&value["loaders"]));
+        let usable = target.loaders().unwrap_or_default();
+        if !versions.contains(&target.version) || !loaders.iter().any(|loader| usable.contains(&loader.as_str())) {
+            return None;
+        }
+        let usable = |file: &&Value| file["filename"].as_str().is_some_and(|name| is_safe_name(name, target.extension()));
+        let files: Vec<&Value> = value["files"].as_array()?.iter().filter(usable).collect();
         let file = files.iter().find(|file| file["primary"] == true).or(files.first())?;
-        let name = text(&file["filename"]).filter(|name| is_safe_name(name))?;
+        if is_resource_pack && file["size"].as_u64()? > pack::MAX_SIZE {
+            return None;
+        }
         let of_kind = |kind: &'static str| {
             value["dependencies"].as_array().into_iter().flatten().filter(move |entry| entry["dependency_type"] == kind)
         };
@@ -216,9 +279,7 @@ impl Release {
             preview: value["version_type"] != "release",
             for_servers: !matches!(environment, "" | "unknown" | "client_only_server_optional"),
             published: text(&value["date_published"])?,
-            versions: texts(&value["game_versions"]),
-            loaders: texts(&value["loaders"]),
-            file: name,
+            file: text(&file["filename"])?,
             url: text(&file["url"]).filter(|url| url.starts_with(FILES))?,
             size: file["size"].as_u64()?,
             sha1: text(&file["hashes"]["sha1"])?,
@@ -226,17 +287,11 @@ impl Release {
             conflicts: of_kind("incompatible").filter_map(|entry| text(&entry["project_id"])).collect(),
         })
     }
-
-    /// Returns whether this version is made for a server.
-    fn fits(&self, target: &Target) -> bool {
-        let loaders = target.loaders().unwrap_or_default();
-        self.versions.contains(&target.version) && self.loaders.iter().any(|loader| loaders.contains(&loader.as_str()))
-    }
 }
 
-/// Returns whether a file name can be used as it is for a jar.
-fn is_safe_name(name: &str) -> bool {
-    name.to_lowercase().ends_with(".jar")
+/// Returns whether a file name has this extension and can be used as it is.
+fn is_safe_name(name: &str, extension: &str) -> bool {
+    name.ends_with(extension)
         && name.len() <= 200
         && !name.starts_with('.')
         && !name.chars().any(|character| matches!(character, '/' | '\\') || character.is_control())
@@ -245,9 +300,8 @@ fn is_safe_name(name: &str) -> bool {
 /// Returns the newest version that fits a server. Beta and alpha versions only count if there is
 /// nothing else.
 fn best(answer: &Value, target: &Target) -> Option<Release> {
-    let mut releases: Vec<Release> = answer.as_array()?.iter().filter_map(Release::read).collect();
-    releases.retain(|release| release.fits(target));
-    releases.into_iter().max_by(|a, b| (!a.preview, &a.published).cmp(&(!b.preview, &b.published)))
+    let releases = answer.as_array()?.iter().filter_map(|value| Release::read(value, target));
+    releases.max_by(|a, b| (!a.preview, &a.published).cmp(&(!b.preview, &b.published)))
 }
 
 /// Answers of the API that are used again.
@@ -300,7 +354,8 @@ impl Catalog {
                 let id = text(&hit["project_id"]);
                 let release = releases.get(&id)?;
                 // The project's own entry can be older than the one of the version
-                if !release.for_servers && hit["server_side"] == "unsupported" {
+                let on_server = target.content != Content::ResourcePacks;
+                if on_server && !release.for_servers && hit["server_side"] == "unsupported" {
                     return None;
                 }
                 Some(Project {
@@ -379,6 +434,21 @@ impl Catalog {
         Ok(title)
     }
 
+    /// Returns the link to the best version of a resource pack.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a request fails or nothing fits the target.
+    pub fn pack_link(&self, target: &Target, project: &str) -> Result<PackLink> {
+        let title = self.title(project)?;
+        let release = self.release(target, project)?.with_context(|| format!("there is no {title} for {target}"))?;
+        let needs = release.needs.iter().filter_map(|need| match need {
+            Need::Project(project) => Some(self.title(project)),
+            Need::Version(_) => None,
+        });
+        Ok(PackLink { needs: needs.collect::<Result<_>>()?, title, url: release.url, sha1: release.sha1 })
+    }
+
     /// Works out what to install for a choice of projects, including everything they need.
     ///
     /// Needed projects that are installed already are left out.
@@ -394,7 +464,7 @@ impl Catalog {
         while let Some((project, needed_by)) = queue.pop_front() {
             let title = self.title(&project)?;
             let Some(release) = self.release(target, &project)? else {
-                let nothing = format!("there is no {title} for {} {}", target.jar_type, target.version);
+                let nothing = format!("there is no {title} for {target}");
                 plan.warnings.push(match needed_by {
                     Some(parent) => format!("{parent} needs {title}, but {nothing}"),
                     None => format!("{title} is left out, because {nothing}"),
@@ -437,7 +507,7 @@ impl Catalog {
         Ok(plan)
     }
 
-    /// Finds out which jar files come from Modrinth, and whether there are newer versions.
+    /// Finds out which files come from Modrinth, and whether there are newer versions.
     ///
     /// Only the checksums of the files are sent. Files that Modrinth does not know are left out.
     ///
@@ -511,9 +581,8 @@ pub fn download(
 ) -> Result<Vec<Download>> {
     ensure!(!releases.is_empty() && releases.len() <= MAX_INSTALLS, "there's nothing to install");
     let answer = get("versions", &[("ids", &json!(releases).to_string())])?;
-    let found: Vec<Release> = answer.as_array().into_iter().flatten().filter_map(Release::read).collect();
-    ensure!(found.len() == releases.len(), "Modrinth doesn't have one of these files anymore, search again");
-    ensure!(found.iter().all(|release| release.fits(target)), "the server's version was changed, search again");
+    let found: Vec<Release> = answer.as_array().into_iter().flatten().filter_map(|value| Release::read(value, target)).collect();
+    ensure!(found.len() == releases.len(), "not everything works with the server's version anymore, search again");
     let total = found.iter().map(|release| release.size).sum();
     before(total)?;
     let client = http::download_client()?;
@@ -615,6 +684,29 @@ fn send(request: RequestBuilder) -> Result<Value> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn links_are_split() {
+        let link = |url| split_link(url).map(|(project, file)| format!("{project} {file}"));
+        assert_eq!(link("https://cdn.modrinth.com/data/AB/versions/CD/Low%20Fire+%C2%A78.zip").unwrap(), "AB Low Fire+§8.zip");
+        assert_eq!(link("https://cdn.modrinth.com/data/AB/versions/CD/100%.zip").unwrap(), "AB 100%.zip");
+        assert_eq!(link("https://example.com/data/AB/versions/CD/a.zip"), None);
+    }
+
+    #[test]
+    fn resource_packs_only_need_a_fitting_file() {
+        let target = Target { content: Content::ResourcePacks, version: "1.21".into() };
+        let release = |size: u64| {
+            let value = json!({
+                "id": "v", "project_id": "p", "version_number": "1", "version_type": "release", "environment": "client_only",
+                "date_published": "2026", "game_versions": ["1.21"], "loaders": ["minecraft"], "dependencies": [],
+                "files": [{ "filename": "a.zip", "primary": true, "url": format!("{FILES}a.zip"), "size": size, "hashes": { "sha1": "0" } }],
+            });
+            Release::read(&value, &target)
+        };
+        assert!(release(5).is_some());
+        assert!(release(pack::MAX_SIZE + 1).is_none());
+    }
+
     fn version(id: &str, kind: &str, published: &str, loader: &str) -> Value {
         json!({
             "id": id, "project_id": "p", "version_number": id, "version_type": kind, "date_published": published,
@@ -634,7 +726,7 @@ mod tests {
 
     #[test]
     fn picks_the_newest_version_that_fits() {
-        let target = |jar_type, version: &str| Target { jar_type, version: version.into() };
+        let target = |jar_type, version: &str| Target { content: Content::Addons(jar_type), version: version.into() };
         let (paper, fabric) = (target(JarType::Paper, "26.4.1"), target(JarType::Fabric, "26.4.1"));
         let answer = json!([
             version("beta", "beta", "2026-12-03", "paper"),
@@ -649,26 +741,36 @@ mod tests {
         assert!(best(&answer, &fabric).unwrap().preview);
         assert_eq!(best(&answer, &target(JarType::Paper, "1.21")), None);
         assert_eq!(best(&answer, &target(JarType::Vanilla, "26.4.1")), None);
+
+        // A version for several loaders has a file for each
+        let mut mixed = version("pack", "release", "2026-12-02", "datapack");
+        mixed["files"][0]["filename"] = "x.zip".into();
+        let packs = Target { content: Content::DataPacks, version: "26.4.1".into() };
+        assert_eq!(best(&json!([mixed]), &packs).unwrap().file, "x.zip");
+        assert_eq!(best(&answer, &packs), None);
     }
 
     #[test]
     fn unusable_versions_are_left_out() {
         let good = version("a", "release", "2026", "paper");
-        assert!(Release::read(&good).unwrap().for_servers);
+        let target = Target { content: Content::Addons(JarType::Paper), version: "26.4.1".into() };
+        assert!(Release::read(&good, &target).unwrap().for_servers);
         // Libraries of this kind are also needed on servers
         let mut library = good.clone();
         library["environment"] = "client_only_server_optional".into();
-        assert!(!Release::read(&library).unwrap().for_servers);
+        assert!(!Release::read(&library, &target).unwrap().for_servers);
         for (path, value) in [
             ("/environment", "client_only"),
             ("/environment", "singleplayer_only"),
-            ("/files/1/filename", "../x.jar"),
-            ("/files/1/filename", "x.zip"),
             ("/files/1/url", "https://example.com/x.jar"),
         ] {
             let mut bad = good.clone();
             *bad.pointer_mut(path).unwrap() = value.into();
-            assert_eq!(Release::read(&bad), None, "{path} {value}");
+            assert_eq!(Release::read(&bad, &target), None, "{path} {value}");
+        }
+        assert!(is_safe_name("a [1.2] b.jar", ".jar"));
+        for name in ["../x.jar", ".x.jar", "a\\x.jar", "a\nx.jar", "x.zip"] {
+            assert!(!is_safe_name(name, ".jar"), "{name}");
         }
     }
 }

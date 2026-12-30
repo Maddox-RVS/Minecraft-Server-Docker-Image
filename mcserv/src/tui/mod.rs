@@ -5,6 +5,7 @@ mod browser;
 mod completion;
 mod draw;
 mod field;
+mod packs;
 mod popup;
 mod tabs;
 mod theme;

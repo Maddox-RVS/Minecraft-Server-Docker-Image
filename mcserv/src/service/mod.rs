@@ -6,6 +6,7 @@
 mod commands;
 mod jobs;
 mod monitor;
+mod restarts;
 mod transfer;
 mod usage;
 
@@ -20,17 +21,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use crate::addons;
-use crate::modrinth::{Catalog, Installed, Origin, Plan, Target};
+use crate::modrinth::{Catalog, Content, Installed, Origin, Plan, Target};
 use crate::protocol::{Activity, Job, Phase, Request, Response, Review, Snapshot, Tone, Usage};
 use crate::provisioner::cfgmaker::{self, Config, JarType};
 use crate::provisioner::jarfinder::JarVersion;
 use crate::provisioner::{self, Version};
 use crate::server::log::{LogBuffer, LogFollower};
 use crate::server::{backups_dir, pack, server_dir, session, socket_path, staging_dir, state_dir, worlds_dir, write_file};
-use crate::worlds::{archive, backups, import};
+use crate::worlds::{archive, backups, import, packs};
 
 /// The number of activity entries that are kept.
 const KEPT_ACTIVITY: usize = 200;
@@ -98,6 +99,8 @@ struct State {
     crash: Option<String>,
     /// When to start the server again after a crash.
     restart_at: Option<Instant>,
+    /// Whether the countdown to a daily restart is in progress.
+    counting_down: bool,
     /// Whether something other than the version changed since the server was started.
     changed: bool,
     /// The result of `memory_kills` when the server was started.
@@ -144,6 +147,17 @@ enum Checked {
         /// The path of the upload.
         upload: PathBuf,
     },
+    /// A data pack.
+    DataPack {
+        /// The zip file.
+        file: PathBuf,
+        /// The name for the file in the world.
+        name: String,
+        /// The holding folder with the zip file, if it was made from a folder.
+        staging: Option<PathBuf>,
+        /// The path of the upload.
+        upload: PathBuf,
+    },
 }
 
 impl Checked {
@@ -152,7 +166,7 @@ impl Checked {
         let staging = match self {
             Checked::World(world, _) => Some(&world.staging),
             Checked::Addons(bundle, _) => bundle.staging.as_ref(),
-            Checked::ResourcePack { staging, .. } => staging.as_ref(),
+            Checked::ResourcePack { staging, .. } | Checked::DataPack { staging, .. } => staging.as_ref(),
         };
         if let Some(staging) = staging {
             fs::remove_dir_all(staging).ok();
@@ -264,27 +278,55 @@ impl Service {
         }
     }
 
-    /// Returns the software and version that add-ons have to work with.
+    /// Returns what add-ons have to work with, or data packs if a `world` is given.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the config is not available, or the version has no data packs.
+    fn target(&self, world: Option<&str>) -> Result<Target> {
+        let state = self.state();
+        let server = &state.config.as_ref().context("the config isn't available yet")?.server;
+        let released = &state.snapshot.released;
+        let has_packs = released.is_empty() || released.as_str() >= packs::FIRST_RELEASE;
+        ensure!(world.is_none() || has_packs, "data packs need Minecraft 1.13 or newer");
+        let content = if world.is_some() { Content::DataPacks } else { Content::Addons(server.jar_type) };
+        Ok(Target { content, version: server.version.clone() })
+    }
+
+    /// Returns what resource packs have to work with.
     ///
     /// # Errors
     ///
     /// Returns an error if the config is not available.
-    fn target(&self) -> Result<Target> {
-        let state = self.state();
-        let server = &state.config.as_ref().context("the config isn't available yet")?.server;
-        Ok(Target { jar_type: server.jar_type, version: server.version.clone() })
+    fn resource_pack_target(&self) -> Result<Target> {
+        let version = self.state().config.as_ref().context("the config isn't available yet")?.server.version.clone();
+        Ok(Target { content: Content::ResourcePacks, version })
     }
 
-    /// Returns where the installed add-ons come from, by file name. Those that Modrinth does not
-    /// know are left out.
+    /// Returns the paths of the installed add-ons, or of the data packs of a `world`, with whether
+    /// they are enabled.
     ///
     /// # Errors
     ///
-    /// Returns an error for Vanilla, or if a request fails.
-    fn origins(&self, target: &Target) -> Result<HashMap<String, Origin>> {
-        let folder = addons::directory(target.jar_type)?;
-        let files: Vec<PathBuf> = addons::list(target.jar_type).iter().map(|addon| folder.join(&addon.file)).collect();
-        let origins = self.catalog.origins(target, &files)?;
+    /// Returns an error if the config is not available, or for add-ons of Vanilla.
+    fn installed_files(&self, world: Option<&str>) -> Result<Vec<(PathBuf, bool)>> {
+        if let Some(world) = world {
+            return packs::list(world).iter().map(|pack| Ok((packs::path(world, pack)?, pack.enabled))).collect();
+        }
+        let jar_type = self.jar_type()?;
+        let folder = addons::directory(jar_type)?;
+        Ok(addons::list(jar_type).iter().map(|addon| (folder.join(&addon.file), addon.enabled)).collect())
+    }
+
+    /// Returns where the installed add-ons or the data packs of a `world` come from, by file name.
+    /// Those that Modrinth does not know are left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for add-ons of Vanilla, or if a request fails.
+    fn origins(&self, world: Option<&str>) -> Result<HashMap<String, Origin>> {
+        let files = self.installed_files(world)?.into_iter().map(|(path, _)| path).filter(|path| path.is_file());
+        let origins = self.catalog.origins(&self.target(world)?, &files.collect::<Vec<_>>())?;
         let named = |(path, origin): (PathBuf, Origin)| Some((path.file_name()?.to_str()?.to_string(), origin));
         Ok(origins.into_iter().filter_map(named).collect())
     }
@@ -293,15 +335,17 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// Returns an error for Vanilla, or if a request fails.
-    fn plan(&self, projects: &[String]) -> Result<Plan> {
-        let target = self.target()?;
-        let origins = self.origins(&target)?;
-        let installed: Vec<Installed> = addons::list(target.jar_type)
+    /// Returns an error for add-ons of Vanilla, or if a request fails.
+    fn plan(&self, world: Option<&str>, projects: &[String]) -> Result<Plan> {
+        let origins = self.origins(world)?;
+        let installed: Vec<Installed> = self
+            .installed_files(world)?
             .into_iter()
-            .filter_map(|addon| Some(Installed { project: origins.get(&addon.file)?.project.clone(), enabled: addon.enabled }))
+            .filter_map(|(path, enabled)| {
+                Some(Installed { project: origins.get(path.file_name()?.to_str()?)?.project.clone(), enabled })
+            })
             .collect();
-        self.catalog.plan(&target, projects, &installed)
+        self.catalog.plan(&self.target(world)?, projects, &installed)
     }
 
     /// Changes the settings and saves them.
@@ -398,17 +442,23 @@ impl Service {
                 Ok(usage) => Response::Usage(usage),
                 Err(error) => Response::Error(format!("{error:#}")),
             },
-            Request::SearchAddons { query, offset } => {
-                match self.target().and_then(|target| self.catalog.search(&target, &query, offset)) {
+            Request::SearchAddons { world, query, offset } => {
+                match self.target(world.as_deref()).and_then(|target| self.catalog.search(&target, &query, offset)) {
                     Ok(page) => Response::Addons(page),
                     Err(error) => Response::Error(format!("{error:#}")),
                 }
             }
-            Request::PlanAddons { projects } => match self.plan(&projects) {
+            Request::SearchResourcePacks { query, offset } => {
+                match self.resource_pack_target().and_then(|target| self.catalog.search(&target, &query, offset)) {
+                    Ok(page) => Response::Addons(page),
+                    Err(error) => Response::Error(format!("{error:#}")),
+                }
+            }
+            Request::PlanAddons { world, projects } => match self.plan(world.as_deref(), &projects) {
                 Ok(plan) => Response::AddonPlan(plan),
                 Err(error) => Response::Error(format!("{error:#}")),
             },
-            Request::AddonOrigins => match self.target().and_then(|target| self.origins(&target)) {
+            Request::AddonOrigins { world } => match self.origins(world.as_deref()) {
                 Ok(origins) => Response::AddonOrigins(origins),
                 Err(error) => Response::Error(format!("{error:#}")),
             },

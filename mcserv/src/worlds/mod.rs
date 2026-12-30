@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod backups;
 pub mod import;
+pub mod packs;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use packs::DataPack;
 use crate::provisioner::cfgmaker::JarType;
 use crate::server::{level, properties, state_dir, worlds_dir, write_file};
 
@@ -136,6 +138,8 @@ pub struct World {
     pub hardcore: bool,
     /// The number of backups, including safety copies.
     pub backups: usize,
+    /// The data packs, including disabled ones.
+    pub packs: Vec<DataPack>,
 }
 
 /// Checks that a name is allowed for a world.
@@ -221,6 +225,7 @@ pub fn list(active: &str, running: bool) -> Result<Vec<World>> {
             version: level.version.or(last_used.map(|used| used.version)),
             hardcore: level.hardcore || (state == WorldState::New && new_world(name).is_some_and(|new| new.hardcore)),
             backups: backups::list(name).len(),
+            packs: packs::list(name),
         });
     };
     names.iter().filter(|name| !is_part(name) && exists(name).unwrap_or(false)).for_each(|name| add(name, WorldState::Ready));

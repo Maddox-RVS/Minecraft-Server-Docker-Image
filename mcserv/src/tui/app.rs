@@ -66,14 +66,40 @@ pub enum Message {
         /// The plan, or why there is none.
         plan: Result<Plan, String>,
     },
-    /// Where the installed plugins or mods come from, by file name.
-    Origins(Result<HashMap<String, Origin>, String>),
+    /// Where the installed plugins or mods come from, or the data packs of a world, by file name.
+    Origins(Option<String>, Result<HashMap<String, Origin>, String>),
     /// A command that was answered, with its outcome.
     Done(Command, Result<(), String>),
 }
 
-/// The server and the files with their sizes that a request about add-ons is for.
-type OriginsKey = (JarType, String, Vec<(String, u64)>);
+/// What a request about the origins of files is for.
+#[derive(PartialEq)]
+struct OriginsKey {
+    /// The world for data packs.
+    world: Option<String>,
+    /// The selected jar type.
+    jar_type: JarType,
+    /// The selected Minecraft version.
+    version: String,
+    /// The names and sizes of the files.
+    files: Vec<(String, u64)>,
+}
+
+/// Where files come from.
+#[derive(Default)]
+pub struct Origins {
+    /// The origins by file name.
+    found: HashMap<String, Origin>,
+    /// What was requested last, and when to repeat it if it failed.
+    asked: Option<(OriginsKey, Option<Instant>)>,
+}
+
+impl Origins {
+    /// Returns the origin of a file, if it is known.
+    pub fn get(&self, file: &str) -> Option<&Origin> {
+        self.found.get(file)
+    }
+}
 
 /// What the connection thread asks the service for.
 #[derive(Default)]
@@ -148,10 +174,10 @@ pub struct App {
     pub popups: Vec<Popup>,
     /// The versions that were requested last, once they arrive.
     pub versions: Option<(JarType, Result<Vec<Version>, String>)>,
-    /// Where the installed plugins or mods come from, by file name.
-    pub origins: HashMap<String, Origin>,
-    /// The server and files that `origins` was requested for, and when to repeat a failed request.
-    origins_asked: Option<(OriginsKey, Option<Instant>)>,
+    /// Where the installed plugins or mods come from.
+    pub origins: Origins,
+    /// Where the data packs of the last opened world come from.
+    pub pack_origins: Origins,
     /// The state of the Console tab.
     pub console: Console,
     /// Whether the advanced settings are shown.
@@ -197,8 +223,8 @@ impl App {
             lost: None,
             popups: vec![],
             versions: None,
-            origins: HashMap::new(),
-            origins_asked: None,
+            origins: Origins::default(),
+            pack_origins: Origins::default(),
             console: Console::default(),
             advanced_open: false,
             toast: None,
@@ -274,44 +300,77 @@ impl App {
         });
     }
 
-    /// Requests where the installed plugins or mods come from, if they changed since the last time.
+    /// Requests where the plugins, mods or data packs on screen come from, if they changed since the
+    /// last time.
     fn fetch_origins(&mut self) {
-        let snapshot = &self.snapshot;
-        let Some(server) = snapshot.config.as_ref().map(|config| &config.server) else { return };
-        if self.tab != Tab::Addons {
-            return;
+        if self.tab == Tab::Addons {
+            self.fetch_origins_of(None);
         }
-        let files = snapshot.addons.iter().map(|addon| (addon.file.clone(), addon.size)).collect();
-        let key = (server.jar_type, server.version.clone(), files);
-        let is_current = |(asked, retry): &(OriginsKey, Option<Instant>)| {
-            *asked == key && retry.is_none_or(|retry| Instant::now() < retry)
-        };
-        if self.origins_asked.as_ref().is_some_and(is_current) {
-            return;
+        let world = self.popups.iter().find_map(|popup| match popup {
+            Popup::Packs(packs) => Some(packs.world.clone()),
+            _ => None,
+        });
+        if world.is_some() {
+            self.fetch_origins_of(world);
         }
-        let is_empty = snapshot.addons.is_empty();
-        self.origins_asked = Some((key, None));
+    }
+
+    /// Requests where the plugins or mods come from, or the data packs of a `world`, if they changed
+    /// since the last time.
+    fn fetch_origins_of(&mut self, world: Option<String>) {
+        let Some(server) = self.snapshot.config.as_ref().map(|config| config.server.clone()) else { return };
+        let files: Vec<(String, u64)> =
+            self.installed(world.as_deref()).into_iter().map(|(file, size, _)| (file.to_string(), size)).collect();
+        let is_empty = files.is_empty();
+        let key = OriginsKey { world: world.clone(), jar_type: server.jar_type, version: server.version, files };
+        let origins = if world.is_some() { &mut self.pack_origins } else { &mut self.origins };
+        if let Some((asked, retry)) = &origins.asked {
+            if *asked == key && retry.is_none_or(|retry| Instant::now() < retry) {
+                return;
+            }
+            if asked.world != world {
+                origins.found.clear();
+            }
+        }
+        origins.asked = Some((key, None));
         if !is_empty {
-            self.ask(Request::AddonOrigins, |reply| {
-                Message::Origins(reply.and_then(|response| match response {
+            self.ask(Request::AddonOrigins { world: world.clone() }, |reply| {
+                let origins = reply.and_then(|response| match response {
                     Response::AddonOrigins(origins) => Ok(origins),
                     _ => Err("unexpected reply".into()),
-                }))
+                });
+                Message::Origins(world, origins)
             });
         }
     }
 
-    /// Returns the origins of the plugins or mods that are still installed.
-    fn installed_origins(&self) -> impl Iterator<Item = &Origin> {
-        self.snapshot.addons.iter().filter_map(|addon| self.origins.get(&addon.file))
+    /// Returns the file name and size of the installed plugins or mods, or of the data packs of a
+    /// `world`, and whether they are enabled.
+    fn installed(&self, world: Option<&str>) -> Vec<(&str, u64, bool)> {
+        match world {
+            Some(name) => {
+                let world = self.snapshot.worlds.iter().find(|world| world.name == name);
+                world.into_iter().flat_map(|world| &world.packs).map(|pack| (pack.file.as_str(), pack.size, pack.enabled)).collect()
+            }
+            None => self.snapshot.addons.iter().map(|addon| (addon.file.as_str(), addon.size, addon.enabled)).collect(),
+        }
     }
 
-    /// Returns the projects of the enabled plugins or mods that have an update.
-    pub fn updates(&self) -> Vec<String> {
-        let enabled = self.snapshot.addons.iter().filter(|addon| addon.enabled);
-        let origins = enabled.filter_map(|addon| self.origins.get(&addon.file));
-        let mut projects: Vec<String> =
-            origins.filter(|origin| origin.update.is_some()).map(|origin| origin.project.clone()).collect();
+    /// Returns the origins of the installed plugins or mods, or of the data packs of a `world`, and
+    /// whether they are enabled.
+    fn installed_origins(&self, world: Option<&str>) -> Vec<(&Origin, bool)> {
+        let origins = if world.is_some() { &self.pack_origins } else { &self.origins };
+        self.installed(world).into_iter().filter_map(|(file, _, enabled)| Some((origins.get(file)?, enabled))).collect()
+    }
+
+    /// Returns the projects of the enabled plugins or mods, or data packs of a `world`, that have an
+    /// update.
+    pub fn updates(&self, world: Option<&str>) -> Vec<String> {
+        let origins = self.installed_origins(world).into_iter();
+        let mut projects: Vec<String> = origins
+            .filter(|(origin, enabled)| *enabled && origin.update.is_some())
+            .map(|(origin, _)| origin.project.clone())
+            .collect();
         projects.sort();
         projects.dedup();
         projects
@@ -319,9 +378,10 @@ impl App {
 
     /// Returns the update for a project, or `Some(None)` if its newest version is installed.
     ///
-    /// Returns `None` if the project is not installed.
-    pub fn addon_update(&self, project: &str) -> Option<Option<String>> {
-        self.installed_origins().find(|origin| origin.project == project).map(|origin| origin.update.clone())
+    /// Returns `None` if the project is not installed, or not in the `world` for a data pack.
+    pub fn addon_update(&self, project: &str, world: Option<&str>) -> Option<Option<String>> {
+        let origins = self.installed_origins(world);
+        origins.iter().find(|(origin, _)| origin.project == project).map(|(origin, _)| origin.update.clone())
     }
 
     /// Requests the versions of a jar type in the background.
@@ -457,16 +517,27 @@ impl App {
                     browser.on_plan(&projects, plan);
                 }
             }
-            Message::Origins(Ok(origins)) => {
+            Message::Origins(Some(world), result) => {
+                // The answer can be about a world that was opened earlier
+                if let Some((asked, retry)) = &mut self.pack_origins.asked
+                    && asked.world == Some(world)
+                {
+                    match result {
+                        Ok(origins) => self.pack_origins.found = origins,
+                        Err(_) => *retry = Some(Instant::now() + ORIGINS_RETRY),
+                    }
+                }
+            }
+            Message::Origins(None, Ok(origins)) => {
                 let focused = self.focused();
-                self.origins = origins;
+                self.origins.found = origins;
                 // The update button changes the positions of the items below it
                 if let Some(index) = focused.and_then(|act| tabs::items(self).iter().position(|item| *item == act)) {
                     self.focus[self.tab as usize] = index;
                 }
             }
-            Message::Origins(Err(_)) => {
-                if let Some((_, retry)) = &mut self.origins_asked {
+            Message::Origins(None, Err(_)) => {
+                if let Some((_, retry)) = &mut self.origins.asked {
                     *retry = Some(Instant::now() + ORIGINS_RETRY);
                 }
             }

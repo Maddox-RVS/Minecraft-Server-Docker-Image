@@ -2,11 +2,13 @@
 
 use super::app::App;
 use super::browser::Browser;
+use super::packs::{self, PacksPopup};
 use super::popup::{
     Choice, Confirm, Entry, Input, InputKind, Menu, NewWorldForm, Popup, UploadPopup, VersionPicker, confirm_switch, printable,
 };
-use super::time_picker::TimePicker;
+use super::time_picker::{Daily, TimePicker};
 use crate::addons;
+use crate::modrinth::split_link;
 use crate::protocol::{Command, Phase, Tone, UploadKind};
 use crate::provisioner::cfgmaker::JarType;
 use crate::schedule::ClockTime;
@@ -113,6 +115,8 @@ pub enum Act {
     UploadAddon,
     /// The plugin or mod with this file name.
     Addon(String),
+    /// The times of day for restarts.
+    RestartTimes,
     /// The option with this name in `server.properties`.
     Property(String),
     /// The line that shows or hides the advanced settings.
@@ -213,13 +217,13 @@ pub fn items(app: &App) -> Vec<Act> {
         Tab::Addons if addons::folder(jar_type(app)).is_none() => vec![],
         Tab::Addons => {
             let addons = snapshot.addons.iter().map(|addon| Act::Addon(addon.file.clone()));
-            let update = (!app.updates().is_empty()).then_some(Act::UpdateAddons);
+            let update = (!app.updates(None).is_empty()).then_some(Act::UpdateAddons);
             [Act::BrowseAddons, Act::UploadAddon].into_iter().chain(update).chain(addons).collect()
         }
         Tab::Settings => {
             let (common, advanced) = settings(app);
             let property = |(key, _): &(String, String)| Act::Property(key.clone());
-            let mut items: Vec<Act> = common.into_iter().map(property).collect();
+            let mut items: Vec<Act> = std::iter::once(Act::RestartTimes).chain(common.into_iter().map(property)).collect();
             if !advanced.is_empty() {
                 items.push(Act::Advanced);
             }
@@ -299,7 +303,8 @@ pub fn act(app: &mut App, act: Act, step: isize) {
         Act::World(name) => world_menu(app, &name),
 
         Act::BackUp => app.send(Command::BackUp),
-        Act::BackupTimes => times_menu(app),
+        Act::BackupTimes => times_menu(app, Daily::Backup),
+        Act::RestartTimes => times_menu(app, Daily::Restart),
         Act::BackupKeep => change_keep(app, step),
         Act::Backup(file) => backup_menu(app, &file),
 
@@ -307,8 +312,8 @@ pub fn act(app: &mut App, act: Act, step: isize) {
             let what = if jar_type(app) == JarType::Fabric { "mods" } else { "plugins" };
             app.show(Tone::Bad, format!("Stop the server first to change its {what}"));
         }
-        Act::BrowseAddons => app.popups.push(Popup::Browse(Browser::default())),
-        Act::UpdateAddons => app.popups.push(Popup::Browse(Browser::for_updates(app.updates()))),
+        Act::BrowseAddons => app.popups.push(Popup::Browse(Browser::new(None))),
+        Act::UpdateAddons => app.popups.push(Popup::Browse(Browser::for_updates(None, app.updates(None)))),
         Act::UploadAddon => app.popups.push(Popup::Upload(UploadPopup::new(UploadKind::Addon))),
         Act::Addon(file) => {
             addon_menu(app, &file);
@@ -436,6 +441,14 @@ fn world_menu(app: &mut App, name: &str) {
             entries.push(Entry::new("Use this world after the next restart", select(false)));
         }
     }
+    if world.state != WorldState::OnlyBackups {
+        entries.push(if packs::supported(app) {
+            let label = format!("Data packs ({})", world.packs.len());
+            Entry::new(&label, Choice::Open(Box::new(Popup::Packs(PacksPopup::new(name)))))
+        } else {
+            Entry::disabled("Data packs (need Minecraft 1.13 or newer)")
+        });
+    }
     if world.state == WorldState::Ready {
         entries.push(Entry::new("Download", Choice::Send(Command::DownloadWorld(name.into()))));
     }
@@ -485,7 +498,7 @@ fn addon_menu(app: &mut App, file: &str) {
     if let Some((project, version)) = app.origins.get(file).and_then(|origin| Some((origin.project.clone(), origin.update.as_ref()?))) {
         let label = format!("Update to {}", printable(version));
         entries.push(if app.snapshot.phase == Phase::Stopped {
-            Entry::new(&label, Choice::Open(Box::new(Popup::Browse(Browser::for_updates(vec![project])))))
+            Entry::new(&label, Choice::Open(Box::new(Popup::Browse(Browser::for_updates(None, vec![project])))))
         } else {
             Entry::disabled(&label)
         });
@@ -539,18 +552,26 @@ fn backup_menu(app: &mut App, file: &str) {
     app.popups.push(Popup::Menu(Menu { title: if backup.reason.is_some() { "Safety copy" } else { "Backup" }.into(), lines, entries, selected: 0 }));
 }
 
-/// Opens the menu of the backup times, or the popup that adds the first one.
-fn times_menu(app: &mut App) {
-    let add = Popup::Time(TimePicker::new());
-    let times = app.snapshot.config.as_ref().map(|config| config.backups.times.clone()).unwrap_or_default();
+/// Opens the list of times for something that happens daily, or the time picker if there are none.
+fn times_menu(app: &mut App, daily: Daily) {
+    let add = Popup::Time(TimePicker::new(daily));
+    let times = app.snapshot.config.as_ref().map(|config| match daily {
+        Daily::Backup => config.backups.times.clone(),
+        Daily::Restart => config.restarts.times.clone(),
+    });
+    let times = times.unwrap_or_default();
     if times.is_empty() {
         return app.popups.push(add);
     }
-    let remove = |time: ClockTime| Entry::new(&format!("Remove {time}"), Choice::Send(Command::RemoveBackupTime(time)));
+    let remove = |time: ClockTime| {
+        let command = if daily == Daily::Backup { Command::RemoveBackupTime(time) } else { Command::RemoveRestartTime(time) };
+        Entry::new(&format!("Remove {time}"), Choice::Send(command))
+    };
     let mut entries = vec![Entry::new("Add a time", Choice::Open(Box::new(add)))];
     entries.extend(times.into_iter().map(remove));
     let lines = vec![format!("It is now {}.", app.snapshot.clock)];
-    app.popups.push(Popup::Menu(Menu { title: "Daily backups".into(), lines, entries, selected: 0 }));
+    let title = if daily == Daily::Backup { "Daily backups" } else { "Daily restarts" };
+    app.popups.push(Popup::Menu(Menu { title: title.into(), lines, entries, selected: 0 }));
 }
 
 /// Changes the number of backups to keep, or opens a popup for it if `step` is 0.
@@ -572,13 +593,19 @@ fn pack_menu(app: &mut App, url: &str) {
     let upload = Popup::Upload(UploadPopup::new(UploadKind::ResourcePack));
     let typed = if link.is_some() { "" } else { url };
     let enter = Input::popup("Resource pack", "The link to a .zip file on the internet", typed, InputKind::Property("resource-pack".into()));
-    let mut entries = vec![Entry::new("Upload a pack", Choice::Open(Box::new(upload)))];
+    let find = Popup::Browse(Browser::for_resource_pack());
+    let mut entries = vec![
+        Entry::new("Find on Modrinth", Choice::Open(Box::new(find))),
+        Entry::new("Upload a pack", Choice::Open(Box::new(upload))),
+    ];
     let mut lines = vec![];
     if let Some(link) = &link {
         lines.push(format!("Players download the uploaded pack from {}, port {}.", link.address, link.port));
         let hint = "The address that players join with, such as play.example.com";
         let address = Input::popup("Address for the pack", hint, &link.address, InputKind::PackAddress);
         entries.push(Entry::new("Change the address", Choice::Open(Box::new(address))));
+    } else if let Some((_, file)) = split_link(url) {
+        lines.push(format!("Players download {} from Modrinth.", crate::server::log::clean(&file)));
     } else if url.is_empty() {
         lines.push("Everyone who joins is asked to download the pack.".into());
     } else {

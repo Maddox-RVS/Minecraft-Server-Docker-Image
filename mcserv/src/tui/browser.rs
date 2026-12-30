@@ -1,4 +1,4 @@
-//! The popup that finds and installs plugins and mods.
+//! The popup that finds plugins, mods, data packs and resource packs.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use super::field::TextField;
 use super::popup::{FIELD, NO, Step, Targets, YES, buttons, printable, window};
 use super::theme::*;
 use super::widgets::*;
-use crate::modrinth::{Page, Plan, Project};
+use crate::modrinth::{Page, Plan, Project, split_link};
 use crate::protocol::{Command, Request, Response};
 use crate::provisioner::cfgmaker::JarType;
 use crate::worlds::archive::size_text;
@@ -26,6 +26,10 @@ const LOAD_AHEAD: usize = 10;
 /// A popup that searches Modrinth and installs what is picked.
 #[derive(Clone, Default)]
 pub struct Browser {
+    /// The world to find data packs for, or `None` for plugins or mods.
+    world: Option<String>,
+    /// Whether to find a resource pack instead, of which only one can be picked.
+    resource_pack: bool,
     /// The field with the search text.
     search: TextField,
     /// When the search text changed, until the search for it starts.
@@ -59,9 +63,28 @@ pub struct Browser {
 }
 
 impl Browser {
+    /// Creates a popup that searches for data packs for a `world`, or for plugins or mods.
+    pub fn new(world: Option<String>) -> Self {
+        Self { world, ..Self::default() }
+    }
+
+    /// Creates a popup that searches for a resource pack.
+    pub fn for_resource_pack() -> Self {
+        Self { resource_pack: true, ..Self::default() }
+    }
+
+    /// Returns whether a project is installed, and the version of an update if there is one.
+    fn installed(&self, app: &App, project: &str) -> Option<Option<String>> {
+        if !self.resource_pack {
+            return app.addon_update(project, self.world.as_deref()).map(|update| update.map(|version| version.to_string()));
+        }
+        let (_, url) = app.snapshot.properties.iter().find(|(name, _)| name == "resource-pack")?;
+        split_link(url).filter(|(used, _)| *used == project).map(|_| None)
+    }
+
     /// Creates a popup that asks to install the newest versions of these projects.
-    pub fn for_updates(projects: Vec<String>) -> Self {
-        Self { only_updates: true, picked: projects, focus: Some(true), ..Self::default() }
+    pub fn for_updates(world: Option<String>, projects: Vec<String>) -> Self {
+        Self { world, only_updates: true, picked: projects, focus: Some(true), ..Self::default() }
     }
 
     /// Returns whether typed characters go into the search field.
@@ -74,6 +97,7 @@ impl Browser {
         match () {
             _ if self.plan.is_some() => &[("▲ ▼", "scroll"), ("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "back")],
             _ if !self.takes_text() => &[("◀ ▶", "choose"), ("▲", "up"), ("Enter", "confirm"), ("Esc", "cancel")],
+            _ if self.resource_pack => &[("Type", "search"), ("▲ ▼", "move"), ("Enter", "pick"), ("Esc", "cancel")],
             _ => &[("Type", "search"), ("▲ ▼", "move"), ("Enter", "pick"), ("Tab", "install"), ("Esc", "cancel")],
         }
     }
@@ -112,7 +136,12 @@ impl Browser {
     fn load(&mut self, app: &App, offset: usize) {
         self.loading = Some(offset);
         let query = self.query.clone().unwrap_or_default();
-        app.ask(Request::SearchAddons { query: query.clone(), offset }, move |reply| {
+        let request = if self.resource_pack {
+            Request::SearchResourcePacks { query: query.clone(), offset }
+        } else {
+            Request::SearchAddons { world: self.world.clone(), query: query.clone(), offset }
+        };
+        app.ask(request, move |reply| {
             let page = reply.and_then(|response| match response {
                 Response::Addons(page) => Ok(page),
                 _ => Err("unexpected reply".into()),
@@ -145,7 +174,7 @@ impl Browser {
     fn make_plan(&mut self, app: &App) {
         (self.planning, self.error) = (true, None);
         let projects = self.picked.clone();
-        app.ask(Request::PlanAddons { projects: projects.clone() }, move |reply| {
+        app.ask(Request::PlanAddons { world: self.world.clone(), projects: projects.clone() }, move |reply| {
             let plan = reply.and_then(|response| match response {
                 Response::AddonPlan(plan) => Ok(plan),
                 _ => Err("unexpected reply".into()),
@@ -217,7 +246,11 @@ impl Browser {
         self.error = None;
         if let Some(index) = self.picked.iter().position(|id| *id == project.id) {
             self.picked.remove(index);
-        } else if app.addon_update(&project.id) == Some(None) {
+        } else if self.resource_pack {
+            // The server has one pack, which can be set again to get its newest version
+            self.picked = vec![project.id.clone()];
+            self.focus = Some(true);
+        } else if self.installed(app, &project.id) == Some(None) {
             self.error = Some(format!("{} is installed already", project.title));
         } else {
             self.picked.push(project.id.clone());
@@ -241,7 +274,8 @@ impl Browser {
             _ if self.sent.is_some() || self.planning => {}
             Some(plan) if plan.installs.is_empty() => {}
             Some(plan) => {
-                let command = Command::InstallAddons(plan.installs.iter().map(|install| install.release.clone()).collect());
+                let releases = plan.installs.iter().map(|install| install.release.clone()).collect();
+                let command = Command::InstallAddons { world: self.world.clone(), releases };
                 self.error = None;
                 self.sent = Some(command.clone());
                 app.send(command);
@@ -249,6 +283,12 @@ impl Browser {
             None if self.picked.is_empty() => {
                 self.error = Some("Pick something from the list first, with Enter".into());
                 self.focus = None;
+            }
+            None if self.resource_pack => {
+                let command = Command::UseResourcePack(self.picked[0].clone());
+                self.error = None;
+                self.sent = Some(command.clone());
+                app.send(command);
             }
             None => self.make_plan(app),
         }
@@ -279,11 +319,16 @@ impl Browser {
 
     /// Draws the results or the plan.
     pub fn draw(&self, app: &App, buffer: &mut Buffer, area: Rect) -> Targets {
-        let is_mods = super::tabs::jar_type(app) == JarType::Fabric;
         if self.plan.is_some() || self.only_updates {
             return self.draw_plan(app, buffer, area);
         }
-        let inner = window(buffer, area, 110, area.height.min(40), if is_mods { "Find mods" } else { "Find plugins" });
+        let title = match &self.world {
+            Some(world) => format!("Find data packs for {}", printable(world)),
+            None if self.resource_pack => "Find a resource pack".into(),
+            None if super::tabs::jar_type(app) == JarType::Fabric => "Find mods".into(),
+            None => "Find plugins".into(),
+        };
+        let inner = window(buffer, area, 110, area.height.min(40), &title);
         let field = Rect::new(inner.x, inner.y, inner.width, 1);
         self.search.draw(buffer, field, self.focus.is_none());
         if self.search.is_empty() {
@@ -291,10 +336,14 @@ impl Browser {
         }
         let mut targets = vec![(field, FIELD)];
 
-        let server = app.snapshot.config.as_ref().map(|config| format!("{} {}", config.server.jar_type, config.server.version));
+        let server = app.snapshot.config.as_ref().map(|config| match self.world {
+            _ if self.resource_pack || self.world.is_some() => format!("Minecraft {}", config.server.version),
+            _ => format!("{} {}", config.server.jar_type, config.server.version),
+        });
         let server = server.unwrap_or_default();
         let (status, color) = match () {
             _ if self.error.is_some() => (self.error.clone().unwrap_or_default(), BAD),
+            _ if self.sent.is_some() => ("One moment...".into(), GOLD),
             _ if self.planning => (format!("{} Checking what else is needed", spinner(app.tick)), GOLD),
             _ if self.results.is_empty() && self.loading.is_none() && self.next.is_none() && self.query.is_some() => {
                 (format!("Nothing found that works with {server}"), MUTED)
@@ -323,7 +372,8 @@ impl Browser {
                 }
             }
             let picked = self.picked.contains(&project.id);
-            let (hint, hint_color) = match app.addon_update(&project.id) {
+            let (hint, hint_color) = match self.installed(app, &project.id) {
+                Some(None) if self.resource_pack => ("in use".into(), GOOD),
                 Some(None) => ("installed".into(), GOOD),
                 Some(Some(_)) => ("update".into(), NOTICE),
                 None => (short_count(project.downloads), FAINT),
@@ -340,7 +390,11 @@ impl Browser {
             draw_details(buffer, details, project);
         }
 
-        let label = if self.picked.is_empty() { "Install".to_string() } else { format!("Install {}", self.picked.len()) };
+        let label = if self.resource_pack {
+            "Use this pack".to_string()
+        } else if self.picked.is_empty() {
+            "Install".to_string()
+        } else { format!("Install {}", self.picked.len()) };
         targets.extend(buttons(buffer, inner, "Cancel", &label, GREEN_SURFACE, self.focus));
         targets
     }

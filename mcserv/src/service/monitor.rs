@@ -10,6 +10,7 @@ use jiff::tz::TimeZone;
 use super::commands::{FIRST_PROPERTIES, HIDDEN_PROPERTIES};
 use super::jobs::{Needs, container_memory, java_memory, mark_played, pack_port, was_played};
 use super::{Service, State};
+use super::restarts::{next_restart, restart_if_due};
 use crate::addons;
 use crate::protocol::{Phase, Tone};
 use crate::provisioner::cfgmaker::JarType;
@@ -44,6 +45,7 @@ pub fn spawn(service: &Arc<Service>) {
         ping_server(service);
         ask_for_speed(service);
         refresh(service);
+        restart_if_due(service);
         back_up_if_due(service);
     });
     every(Duration::from_secs(30), measure_sizes);
@@ -336,7 +338,8 @@ fn back_up_if_due(service: &Arc<Service>) {
     {
         let state = service.state();
         let settled = matches!(state.phase(), Phase::Stopped | Phase::Running);
-        if !settled || state.main_job.is_some() || state.side_job.is_some() {
+        // A restart at the same time goes first, as it has been announced
+        if !settled || state.counting_down || state.main_job.is_some() || state.side_job.is_some() {
             return;
         }
     }
@@ -426,6 +429,7 @@ pub fn refresh(service: &Service) {
     let uploads = service.scan_uploads();
     let downloads = service.watch_downloads();
     let next_backup = next_backup(config.as_ref().map_or(&[], |config| &config.backups.times));
+    let next_restart = next_restart(config.as_ref().map_or(&[], |config| &config.restarts.times));
 
     let mut state = service.state();
     let phase = state.phase();
@@ -448,6 +452,7 @@ pub fn refresh(service: &Service) {
     snapshot.active_world = active;
     snapshot.backups = backups;
     snapshot.next_backup = next_backup;
+    snapshot.next_restart = next_restart;
     snapshot.clock = schedule::clock();
     snapshot.addons = addons;
     snapshot.addon_count = addon_count;
