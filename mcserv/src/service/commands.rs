@@ -25,7 +25,7 @@ use crate::worlds::{self, World, WorldState, backups, packs};
 /// The options that the Settings tab does not show.
 ///
 /// The service sets them itself or changes them through other commands.
-pub const HIDDEN_PROPERTIES: [&str; 9] = [
+const HIDDEN_PROPERTIES: [&str; 9] = [
     "server-port",
     "server-ip",
     "level-name",
@@ -36,6 +36,14 @@ pub const HIDDEN_PROPERTIES: [&str; 9] = [
     "hardcore",
     "white-list",
 ];
+
+/// Returns whether the Settings tab leaves an option out.
+///
+/// That includes everything about RCON, queries and the management server. The container does not
+/// open their ports, and a management server without a certificate keeps Minecraft from starting.
+pub fn is_hidden(key: &str) -> bool {
+    HIDDEN_PROPERTIES.contains(&key) || key.contains("rcon") || key.contains("query") || key.starts_with("management-server-")
+}
 
 /// The options to show until the server has written its own list, with their default values.
 pub const FIRST_PROPERTIES: [(&str, &str); 9] = [
@@ -77,7 +85,14 @@ impl Service {
         match command {
             Command::Start { accept_risk } => self.begin_start(accept_risk, false),
             Command::Stop => self.begin_stop(),
-            Command::Kill => self.kill(),
+            Command::Kill => {
+                {
+                    // The question can still be open after the server stopped, or started again
+                    let state = self.state();
+                    ensure!(state.phase() == Phase::Stopping && state.main_job.is_none(), "the server isn't stuck anymore");
+                }
+                self.kill()
+            }
             Command::Restart { accept_risk } => self.begin_restart(accept_risk),
             Command::SetJarType { jar_type, clear_addons } => self.set_jar_type(jar_type, clear_addons),
             Command::SetVersion { version, clear_addons } => {
@@ -534,7 +549,7 @@ impl Service {
     /// cannot be saved.
     fn set_property(&self, key: &str, value: String) -> Result<()> {
         let known = self.state().snapshot.properties.iter().find(|(name, _)| name == key).map(|(_, value)| value.clone());
-        let current = known.filter(|_| !HIDDEN_PROPERTIES.contains(&key)).context("this version has no such setting")?;
+        let current = known.filter(|_| !is_hidden(key)).context("this version has no such setting")?;
         ensure!(!value.chars().any(char::is_control) && value.len() <= 4000, "that text can't be used");
         if let Some(choices) = properties::choices(key) {
             ensure!(choices.contains(&value.as_str()), "that isn't one of the choices");
@@ -543,7 +558,8 @@ impl Service {
         } else if matches!(current.as_str(), "true" | "false") {
             ensure!(matches!(value.as_str(), "true" | "false"), "this setting is either on or off");
         } else if current.parse::<i64>().is_ok() {
-            ensure!(value.parse::<i64>().is_ok(), "this setting has to be a whole number");
+            let number = value.parse().ok().context("this setting has to be a whole number")?;
+            properties::check_number(key, number)?;
         }
         let mut changes = BTreeMap::from([(key.to_string(), value)]);
         if key == "resource-pack" {

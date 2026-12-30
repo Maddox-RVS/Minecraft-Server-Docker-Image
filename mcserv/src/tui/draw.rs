@@ -1460,9 +1460,11 @@ mod tests {
         press(&mut app, &[KeyCode::Char('r')]);
         let restart = Command::Restart { accept_risk: false };
         assert_eq!(app.last_sent.take(), Some(restart.clone()));
+        app.power_used = None; // as if some time passed
         press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
         assert_eq!(app.last_sent.take(), Some(restart));
         assert!(matches!(&app.popups[..], [Popup::Packs(_)]));
+        app.power_used = None;
 
         // Players online are a reason to ask first
         app.snapshot.players = Some(crate::server::ping::Players { online: 2, max: 20 });

@@ -184,6 +184,8 @@ pub struct App {
     pub advanced_open: bool,
     /// The notification on screen, with the time it appeared.
     pub toast: Option<(Tone, String, Instant)>,
+    /// When the server was last started or stopped here, or its button was pressed too soon after.
+    pub power_used: Option<Instant>,
     /// The number of commands that have no answer yet.
     pub working: usize,
     /// The clickable areas of the last drawn frame. Later ones lie on top of earlier ones.
@@ -228,6 +230,7 @@ impl App {
             console: Console::default(),
             advanced_open: false,
             toast: None,
+            power_used: None,
             working: 0,
             targets: vec![],
             tick: 0,
@@ -279,6 +282,9 @@ impl App {
     /// Sends a command to the service in the background.
     pub fn send(&mut self, command: Command) {
         self.working += 1;
+        if matches!(command, Command::Start { .. } | Command::Stop | Command::Restart { .. }) {
+            self.power_used = Some(Instant::now());
+        }
         #[cfg(test)]
         self.last_sent.replace(command.clone());
         self.commands.send(command).ok();

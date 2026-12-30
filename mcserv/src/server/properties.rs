@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use super::write_file;
 
@@ -27,12 +27,43 @@ pub fn choices(key: &str) -> Option<&'static [&'static str]> {
 
 /// Returns whether an option holds text, even if its value looks like a number or a switch.
 pub fn is_text(key: &str) -> bool {
-    const TEXT: [&str; 12] = [
+    const TEXT: [&str; 11] = [
         "motd", "server-name", "texture-pack", "resource-pack", "resource-pack-id", "resource-pack-prompt",
-        "resource-pack-sha1", "resource-pack-hash", "rcon.password", "bug-report-link", "initial-enabled-packs",
+        "resource-pack-sha1", "resource-pack-hash", "bug-report-link", "initial-enabled-packs",
         "initial-disabled-packs",
     ];
-    TEXT.contains(&key) || key.starts_with("management-server-") && !key.ends_with("-port") && !key.ends_with("-enabled")
+    TEXT.contains(&key)
+}
+
+/// Checks that a number makes sense for an option.
+///
+/// Minecraft replaces most other numbers without telling, but some of them keep players out or make
+/// the server stop itself.
+///
+/// # Errors
+///
+/// Returns an error that describes the numbers to choose from.
+pub fn check_number(key: &str, number: i64) -> Result<()> {
+    const MAX: i64 = i32::MAX as i64;
+    let (min, max) = match key {
+        "view-distance" => (2, 32),
+        "simulation-distance" => (3, 32),
+        "max-players" => (1, 100_000),
+        "op-permission-level" => (0, 4),
+        "function-permission-level" => (1, 4),
+        "entity-broadcast-range-percentage" => (10, 1000),
+        "max-world-size" => (1, 29_999_984),
+        "spawn-protection" | "player-idle-timeout" | "rate-limit" => (0, MAX),
+        "network-compression-threshold" | "max-tick-time" => (-1, MAX),
+        _ => (-MAX, MAX),
+    };
+    ensure!(number >= min, "this number can't be lower than {min}");
+    ensure!(number <= max, "this number can't be higher than {max}");
+    // The time in milliseconds after which a slow tick counts as a freeze
+    ensure!(key != "max-tick-time" || !(1..10_000).contains(&number), "use at least 10000, or 0 to turn it off");
+    // The number of packets per second after which a player is kicked
+    ensure!(key != "rate-limit" || !(1..100).contains(&number), "use at least 100, or 0 to turn it off");
+    Ok(())
 }
 
 /// Returns a value of `difficulty` or `gamemode` in the notation of a version with this release
@@ -196,6 +227,16 @@ mod tests {
         );
         assert_eq!(updated("", &changes(&[("hardcore", "true")])), "hardcore=true\n");
         assert_eq!(updated("a=1\na=2\n", &changes(&[("a", "3")])), "a=3\n");
+    }
+
+    #[test]
+    fn harmful_numbers_are_refused() {
+        for (key, number) in [("max-tick-time", 1), ("rate-limit", 1), ("max-players", -5), ("view-distance", 99), ("other", 1 << 40)] {
+            assert!(check_number(key, number).is_err(), "{key}={number}");
+        }
+        for (key, number) in [("max-tick-time", -1), ("max-tick-time", 60000), ("rate-limit", 0), ("max-players", 20), ("other", -1)] {
+            assert!(check_number(key, number).is_ok(), "{key}={number}");
+        }
     }
 
     #[test]

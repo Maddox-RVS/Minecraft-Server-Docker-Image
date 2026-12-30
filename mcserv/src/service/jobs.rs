@@ -327,6 +327,12 @@ impl Service {
             // Docker maps this fixed port to the one set in .env
             changes.insert("server-port".into(), "25565".into());
             changes.insert("server-ip".into(), String::new());
+            // The Settings tab hides these, and they can keep the server from starting
+            for key in ["management-server-enabled", "enable-rcon"] {
+                if properties::get(&current, key) == Some("true") {
+                    changes.insert(key.into(), "false".into());
+                }
+            }
             changes.insert("level-name".into(), world.clone());
             // The port and the version can have changed since the pack was uploaded
             let url = changes.get("resource-pack").map(String::as_str).or(properties::get(&current, "resource-pack"));

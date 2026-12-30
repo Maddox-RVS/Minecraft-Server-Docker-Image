@@ -1,5 +1,7 @@
 //! The items in each tab, and what they do.
 
+use std::time::{Duration, Instant};
+
 use super::app::App;
 use super::browser::Browser;
 use super::packs::{self, PacksPopup};
@@ -153,6 +155,9 @@ pub const COMMON: [(&str, &str, &str); 15] = [
     ("require-resource-pack", "Require the pack", "Kicks who declines it"),
 ];
 
+/// How long the buttons for starting and stopping ignore another press.
+const DOUBLE_PRESS: Duration = Duration::from_millis(800);
+
 /// The control that changes a setting.
 #[derive(Debug, PartialEq)]
 pub enum Control {
@@ -257,6 +262,12 @@ pub fn act(app: &mut App, act: Act, step: isize) {
     }
     let adjustable = matches!(act, Act::BackupKeep | Act::Property(_));
     if step != 0 && !adjustable {
+        return;
+    }
+    // The second press of a double click would undo the first one, such as cancel a start. Every
+    // ignored press counts, so holding the key down does nothing either.
+    if matches!(act, Act::Power | Act::Restart) && app.power_used.is_some_and(|used| used.elapsed() < DOUBLE_PRESS) {
+        app.power_used = Some(Instant::now());
         return;
     }
     match act {
@@ -700,5 +711,19 @@ mod tests {
         assert_eq!(control("motd", "A Minecraft Server"), Control::Text);
         assert!(matches!(control("difficulty", "3"), Control::Choice(_, 3)));
         assert!(matches!(control("gamemode", "creative"), Control::Choice(_, 1)));
+    }
+
+    #[test]
+    fn a_double_press_does_not_undo_a_start() {
+        let mut app = App::new();
+        app.snapshot.phase = Phase::Stopped;
+        act(&mut app, Act::Power, 0);
+        assert!(matches!(app.last_sent.take(), Some(Command::Start { .. })));
+        app.snapshot.phase = Phase::Starting;
+        act(&mut app, Act::Power, 0);
+        assert!(app.last_sent.is_none());
+        app.power_used = Instant::now().checked_sub(DOUBLE_PRESS);
+        act(&mut app, Act::Power, 0);
+        assert!(matches!(app.last_sent, Some(Command::Stop)));
     }
 }
