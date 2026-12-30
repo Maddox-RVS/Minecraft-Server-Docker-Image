@@ -401,7 +401,7 @@ fn world_menu(app: &mut App, name: &str) {
     }
     let mut entries = vec![];
     if world.state == WorldState::OnlyBackups {
-        lines.push("This world was deleted. Make it active to load one of its backups.".into());
+        lines.push("This world was deleted. To get it back, use this world and load one of its backups in the Backups tab.".into());
     }
     if !world.active {
         let select = |restart| Choice::Send(Command::SelectWorld { name: name.into(), restart });
@@ -423,9 +423,15 @@ fn world_menu(app: &mut App, name: &str) {
             1 => "Its backup is kept.".into(),
             count => format!("Its {count} backups are kept."),
         };
+        let next = app.snapshot.worlds.iter().find(|other| other.name != name && other.state != WorldState::OnlyBackups);
+        let after = match next {
+            _ if !world.active => String::new(),
+            Some(next) => format!(" \"{}\" becomes the active world.", next.name),
+            None => " It's the last one, so the next start makes a new world.".into(),
+        };
         let delete = Confirm::new(
             "Delete world",
-            format!("Delete \"{name}\"? {kept}"),
+            format!("Delete \"{name}\"? {kept}{after}"),
             "Delete",
             Choice::Send(Command::DeleteWorld(name.into())),
         );

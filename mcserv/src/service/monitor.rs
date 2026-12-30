@@ -419,7 +419,7 @@ pub fn refresh(service: &Service) {
     let port = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
 
     let player_list = players::read(&dir, &installed_released, &online);
-    let worlds = worlds::list(&active).unwrap_or_default();
+    let worlds = worlds::list(&active, running).unwrap_or_default();
     let backups = backups::list(&active);
     let addons = server.as_ref().map(|server| addons::list(server.jar_type)).unwrap_or_default();
     let uploads = service.scan_uploads();

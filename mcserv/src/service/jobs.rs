@@ -899,11 +899,7 @@ impl Service {
         if worlds::check_name(&name).is_err() {
             name = "imported".into();
         }
-        let free = |name: &String| worlds::is_free(name).unwrap_or(false);
-        if !free(&name) {
-            name = (2..).map(|number| format!("{name} {number}")).find(free).unwrap_or(name);
-        }
-        (name, notes, Checked::World(checked, upload))
+        (worlds::free_name(&name), notes, Checked::World(checked, upload))
     }
 
     /// Imports the checked upload and removes it from the upload folder.
@@ -925,6 +921,7 @@ impl Service {
                 worlds::install(&world.layout, name)?;
                 fs::remove_dir_all(&world.staging).ok();
                 mark_played(name);
+                self.use_only_world()?;
                 Ok((format!("Imported \"{name}\""), upload))
             })(),
             Checked::Addon(upload) => self.jar_type().and_then(|jar_type| addons::install(upload, jar_type)).map(|addon| {

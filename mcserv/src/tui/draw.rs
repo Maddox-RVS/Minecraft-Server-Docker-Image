@@ -19,7 +19,7 @@ use crate::server::log::clean;
 use crate::server::pack::Link;
 use crate::server::players::List;
 use crate::worlds::backups::{Backup, KEPT_COPIES};
-use crate::worlds::WorldState;
+use crate::worlds::{World, WorldState};
 use crate::worlds::archive::{RESERVED_SPACE, size_text};
 
 /// The minimum number of columns the TUI needs.
@@ -302,13 +302,15 @@ fn draw_status(app: &App, buffer: &mut Buffer, area: Rect) {
     let x = text(buffer, inner.x, inner.y, 2, icon, color, true);
     text(buffer, x + 1, inner.y, 20, name, color, true);
 
+    let listed = snapshot.worlds.iter().any(|world| world.active);
+    let world = if listed { format!("World {}", snapshot.active_world) } else { "New world on start".into() };
     // A running server can differ from the selected settings
     let selected = snapshot.config.as_ref().map(|config| &config.server);
     let half = inner.width / 2 - 1;
     if let Some(server) = snapshot.launched.as_ref().filter(|_| phase != Phase::Stopped).or(selected) {
         text(buffer, inner.x, inner.y + 1, half, &format!("{} {}", server.jar_type, server.version), TEXT, false);
     }
-    text(buffer, inner.x, inner.y + 2, half, &format!("World {}", snapshot.active_world), MUTED, false);
+    text(buffer, inner.x, inner.y + 2, half, &world, MUTED, false);
     let low = snapshot.stats.disk_total > 0 && snapshot.stats.disk_free < RESERVED_SPACE * 4;
     let (detail, color) = match phase {
         _ if low => (format!("Only {} of disk space left!", size_text(snapshot.stats.disk_free)), BAD),
@@ -584,7 +586,17 @@ fn draw_worlds(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     if app.snapshot.restart_needed {
         text_right(buffer, list.right() - 2, list.y, " Restart to apply ", NOTICE, true);
     }
-    let lines: Vec<Line> = app.snapshot.worlds.iter().map(|world| Line::Item(Act::World(world.name.clone()))).collect();
+    let (deleted, worlds): (Vec<&World>, Vec<&World>) =
+        app.snapshot.worlds.iter().partition(|world| world.state == WorldState::OnlyBackups);
+    let item = |world: &&World| Line::Item(Act::World(world.name.clone()));
+    let mut lines: Vec<Line> = worlds.iter().map(item).collect();
+    if worlds.is_empty() {
+        lines.push(Line::Note("No worlds, the next start makes a new one".into()));
+    }
+    if !deleted.is_empty() {
+        lines.extend([Line::Gap, Line::Heading("Deleted worlds (only backups are left)".into())]);
+        lines.extend(deleted.iter().map(item));
+    }
     draw_list(app, buffer, row_area(inner), &lines, |app, buffer, line, act, focused| {
         let Act::World(name) = act else { return };
         let Some(world) = app.snapshot.worlds.iter().find(|world| world.name == *name) else { return };
@@ -595,7 +607,7 @@ fn draw_worlds(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
         match world.state {
             WorldState::Ready => details.extend(world.version.clone()),
             WorldState::New => details.push("new, made on next start".into()),
-            WorldState::OnlyBackups => details.push("deleted".into()),
+            WorldState::OnlyBackups => {}
         }
         if world.hardcore {
             details.push("hardcore".into());
@@ -1244,6 +1256,33 @@ mod tests {
         assert!(render(&mut app, 80, 24).contains("▶ Cancel ◀"));
         press(&mut app, &[KeyCode::Enter]);
         assert!(app.popups.is_empty() && app.last_sent.is_none());
+    }
+
+    #[test]
+    fn every_world_can_be_deleted() {
+        let mut app = app();
+        app.tab = Tab::Worlds;
+        app.snapshot.phase = Phase::Stopped;
+        app.snapshot.worlds.truncate(2);
+        let question = |app: &mut App| {
+            tabs::act(app, Act::World("world 0".into()), 0);
+            press(app, &[KeyCode::Up, KeyCode::Enter]);
+            let screen = render(app, 100, 40);
+            app.popups.clear();
+            screen
+        };
+        let screen = question(&mut app);
+        assert!(screen.contains("becomes the active world"), "{screen}");
+        app.snapshot.worlds.truncate(1);
+        let screen = question(&mut app);
+        assert!(screen.contains("the last one"), "{screen}");
+
+        app.snapshot.worlds[0].state = WorldState::OnlyBackups;
+        app.snapshot.worlds[0].active = false;
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("No worlds, the next start makes a new one") && screen.contains("Deleted worlds"), "{screen}");
+        app.tab = Tab::Server;
+        assert!(render(&mut app, 64, 20).contains("New world on start"));
     }
 
     #[test]
