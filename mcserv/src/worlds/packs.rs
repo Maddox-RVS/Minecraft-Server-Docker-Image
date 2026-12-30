@@ -61,6 +61,11 @@ pub fn needs_restart(pack: &Path) -> bool {
     })
 }
 
+/// Returns whether the server keeps using parts of a pack after it is removed, until it restarts.
+fn in_use_until_restart(world: &str, pack: &DataPack) -> bool {
+    pack.enabled && path(world, pack).is_ok_and(|path| needs_restart(&path))
+}
+
 /// Returns the path of a pack in a world.
 ///
 /// # Errors
@@ -107,16 +112,9 @@ fn entry(world: &str, file: &str) -> Result<DataPack> {
     list(world).into_iter().find(|pack| pack.file == file).context("that data pack doesn't exist anymore")
 }
 
-/// Returns the path of a pack of a world by its file name.
-///
-/// # Errors
-///
-/// Returns an error if the world does not have it.
-pub fn find(world: &str, file: &str) -> Result<PathBuf> {
-    path(world, &entry(world, file)?)
-}
-
 /// Adds a zip file to a world under a name, and replaces the pack with that name.
+///
+/// Returns whether a reload does not apply everything in the new or the replaced pack.
 ///
 /// The world can be one that is not generated yet. An `unpacked` file is linked instead of copied
 /// if possible.
@@ -125,7 +123,7 @@ pub fn find(world: &str, file: &str) -> Result<PathBuf> {
 ///
 /// Returns an error if the world does not exist, the name is not one for a zip file, the disk has
 /// too little space, or a file cannot be copied, removed or renamed.
-pub fn install(source: &Path, name: &str, world: &str, unpacked: bool) -> Result<()> {
+pub fn install(source: &Path, name: &str, world: &str, unpacked: bool) -> Result<bool> {
     ensure!(!world.contains('/') && (exists(world)? || new_world(world).is_some()), "there is no such world");
     ensure!(name.ends_with(".zip") && !name.starts_with('.') && !name.contains('/'), "the data pack has an unusable name");
     let folder = folder(world, true)?;
@@ -141,19 +139,23 @@ pub fn install(source: &Path, name: &str, world: &str, unpacked: bool) -> Result
         fs::remove_file(&part).ok();
         bail!("the upload changed while it was being copied, try again");
     }
+    let mut partly = needs_restart(&part);
     if let Ok(old) = entry(world, name) {
+        partly |= in_use_until_restart(world, &old);
         remove(&path(world, &old)?).context("could not remove the old version")?;
     }
     fs::rename(&part, folder.join(name))?;
-    Ok(())
+    Ok(partly)
 }
 
 /// Enables or disables a pack of a world.
 ///
+/// Returns whether a reload does not apply everything in it.
+///
 /// # Errors
 ///
 /// Returns an error if the world does not have the pack or it cannot be moved.
-pub fn set_enabled(world: &str, file: &str, enabled: bool) -> Result<()> {
+pub fn set_enabled(world: &str, file: &str, enabled: bool) -> Result<bool> {
     let pack = entry(world, file)?;
     let to = folder(world, enabled)?;
     fs::create_dir_all(&to)?;
@@ -161,16 +163,22 @@ pub fn set_enabled(world: &str, file: &str, enabled: bool) -> Result<()> {
         ensure!(!to.join(file).exists(), "there already is a data pack named {file}");
         fs::rename(path(world, &pack)?, to.join(file)).context("could not move the data pack")?;
     }
-    Ok(())
+    Ok(needs_restart(&to.join(file)))
 }
 
 /// Deletes a pack of a world.
 ///
+/// Returns `None` if the pack was disabled, or else whether a reload does not remove everything
+/// that it added.
+///
 /// # Errors
 ///
 /// Returns an error if the world does not have the pack or it cannot be deleted.
-pub fn delete(world: &str, file: &str) -> Result<()> {
-    remove(&path(world, &entry(world, file)?)?).context("could not delete the data pack")
+pub fn delete(world: &str, file: &str) -> Result<Option<bool>> {
+    let pack = entry(world, file)?;
+    let partly = in_use_until_restart(world, &pack);
+    remove(&path(world, &pack)?).context("could not delete the data pack")?;
+    Ok(pack.enabled.then_some(partly))
 }
 
 /// Deletes a file or folder.

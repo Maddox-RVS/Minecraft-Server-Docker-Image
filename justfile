@@ -23,7 +23,7 @@ containerize action="start" *args:
     ssh_port=$(sed -n 's/^SSH_PORT=//p' .env | tail -1 | tr -d "\"' \r")
     ssh_port="${ssh_port:-2200}"
 
-    # Backup times and names use this machine's time zone
+    # Backups and restarts use this machine's time zone
     if ! grep -q '^TZ=' .env; then
         zone=$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p')
         if [ -z "$zone" ]; then
@@ -33,7 +33,7 @@ containerize action="start" *args:
             zone=UTC
             echo "Couldn't find this machine's time zone. Set TZ in .env, for example to Europe/London."
         fi
-        printf '%s\n' '' '# The time zone for backup times, such as America/New_York' "TZ=$zone" >> .env
+        printf '%s\n' '' '# The time zone for backups and restarts, such as America/New_York' "TZ=$zone" >> .env
     fi
     # The value in .env counts, not one from this shell
     unset TZ

@@ -507,7 +507,10 @@ fn addon_menu(app: &mut App, file: &str) {
     }
     let label = if addon.enabled { "Disable" } else { "Enable" };
     let mut entries = vec![];
-    if let Some((project, version)) = app.origins.get(file).and_then(|origin| Some((origin.project.clone(), origin.update.as_ref()?))) {
+    // An update would enable the add-on
+    if addon.enabled
+        && let Some((project, version)) = app.origins.get(file).and_then(|origin| Some((origin.project.clone(), origin.update.as_ref()?)))
+    {
         let label = format!("Update to {}", printable(version));
         entries.push(if app.snapshot.phase == Phase::Stopped {
             Entry::new(&label, Choice::Open(Box::new(Popup::Browse(Browser::for_updates(None, vec![project])))))

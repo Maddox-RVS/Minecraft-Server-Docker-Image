@@ -58,7 +58,8 @@ impl Service {
     /// Tells the players about a restart, counts down, and restarts the server.
     ///
     /// `moment` is the time it is planned for, and `due` is the same moment. Work in progress, such
-    /// as a backup, delays the restart. It is called off if the server stops or the time is removed.
+    /// as a backup, delays the restart. It is called off if the server stops or the time is removed,
+    /// and skipped if the selected version needs a confirmation.
     fn count_down(self: &Arc<Self>, moment: Timestamp, mut due: Instant) {
         if self.state().snapshot.risk.is_some() {
             self.say(Tone::Bad, "Skipped the daily restart, because the selected version needs a confirmation. Restart from the Server tab.");

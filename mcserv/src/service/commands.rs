@@ -174,15 +174,15 @@ impl Service {
             Command::InstallAddons { world, releases } => self.begin_install(world, releases),
             Command::SetPackEnabled { world, file, enabled } => {
                 let _job = self.claim("Changing a data pack", Needs::Both)?;
-                let partly = packs::find(&world, &file).is_ok_and(|path| packs::needs_restart(&path));
-                packs::set_enabled(&world, &file, enabled)?;
+                let partly = packs::set_enabled(&world, &file, enabled)?;
                 self.finish_pack_change(&world, if enabled { "Enabled" } else { "Disabled" }, file, partly)
             }
             Command::DeletePack { world, file } => {
                 let _job = self.claim("Deleting a data pack", Needs::Both)?;
-                let partly = packs::find(&world, &file).is_ok_and(|path| packs::needs_restart(&path));
-                packs::delete(&world, &file)?;
-                self.finish_pack_change(&world, "Removed", file, partly)
+                match packs::delete(&world, &file)? {
+                    Some(partly) => self.finish_pack_change(&world, "Removed", file, partly),
+                    None => Ok(()), // the server was not using it
+                }
             }
             Command::DeleteAddon(file) => {
                 let _job = self.claim("Deleting an add-on", Needs::Both)?;

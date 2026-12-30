@@ -124,7 +124,10 @@ impl PacksPopup {
     fn pack_menu(&self, app: &App, pack: &DataPack) -> Popup {
         let (world, file) = (self.world.clone(), pack.file.clone());
         let mut entries = vec![];
-        if let Some((project, version)) = app.pack_origins.get(&file).and_then(|origin| Some((&origin.project, origin.update.as_ref()?))) {
+        // An update would enable the pack
+        if pack.enabled
+            && let Some((project, version)) = app.pack_origins.get(&file).and_then(|origin| Some((&origin.project, origin.update.as_ref()?)))
+        {
             let browser = Browser::for_updates(Some(world.clone()), vec![project.clone()]);
             entries.push(Entry::new(&format!("Update to {}", printable(version)), Choice::Open(Box::new(Popup::Browse(browser)))));
         }

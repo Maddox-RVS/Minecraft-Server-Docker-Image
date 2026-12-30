@@ -93,7 +93,7 @@ impl std::fmt::Display for Target {
     }
 }
 
-/// A plugin or mod in the search results.
+/// A plugin, mod or pack in the search results.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     /// The identifier.
@@ -130,7 +130,7 @@ pub struct Page {
 pub struct Install {
     /// The identifier of the version.
     pub release: String,
-    /// The name of the plugin or mod.
+    /// The name of the plugin, mod or data pack.
     pub title: String,
     /// The version.
     pub version: String,
@@ -443,10 +443,11 @@ impl Catalog {
         let title = self.title(project)?;
         let release = self.release(target, project)?.with_context(|| format!("there is no {title} for {target}"))?;
         let needs = release.needs.iter().filter_map(|need| match need {
-            Need::Project(project) => Some(self.title(project)),
+            // It can be gone from Modrinth, which is no reason to refuse the pack
+            Need::Project(project) => self.title(project).ok(),
             Need::Version(_) => None,
         });
-        Ok(PackLink { needs: needs.collect::<Result<_>>()?, title, url: release.url, sha1: release.sha1 })
+        Ok(PackLink { needs: needs.collect(), title, url: release.url, sha1: release.sha1 })
     }
 
     /// Works out what to install for a choice of projects, including everything they need.
