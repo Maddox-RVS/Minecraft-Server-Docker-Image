@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 
 use super::Service;
-use super::jobs::{Needs, mark_played};
+use super::jobs::{Needs, RESTART_HINT, mark_played};
 use super::monitor::next_backup;
 use crate::addons;
 use crate::protocol::{Command, Phase, Tone};
@@ -19,7 +19,7 @@ use crate::schedule::ClockTime;
 use crate::server::pack::Link;
 use crate::server::players::{self, List};
 use crate::server::{properties, server_dir, session, state_dir};
-use crate::worlds::{self, World, WorldState, backups};
+use crate::worlds::{self, World, WorldState, backups, packs};
 
 /// The options that the Settings tab does not show.
 ///
@@ -49,8 +49,19 @@ pub const FIRST_PROPERTIES: [(&str, &str); 9] = [
     ("resource-pack", ""),
 ];
 
-/// The maximum number of times of day for automatic backups.
-const MAX_BACKUP_TIMES: usize = 24;
+/// The maximum number of times of day on a list.
+const MAX_TIMES: usize = 24;
+
+/// Checks that a time of day can be added to a list.
+///
+/// # Errors
+///
+/// Returns an error if the time is already on the list, or the list is full.
+fn check_new_time(times: &[ClockTime], added: ClockTime) -> Result<()> {
+    ensure!(!times.contains(&added), "{added} is already on the list");
+    ensure!(times.len() < MAX_TIMES, "there can't be more than {MAX_TIMES} times");
+    Ok(())
+}
 
 impl Service {
     /// Carries out a command.
@@ -83,6 +94,17 @@ impl Service {
             Command::AddBackupTime(time) => self.add_backup_time(time),
             Command::RemoveBackupTime(time) => {
                 self.change_config(|config| config.backups.times.retain(|kept| *kept != time))
+            }
+            Command::AddRestartTime(time) => {
+                let current = self.state().config.as_ref().map(|config| config.restarts.times.clone()).unwrap_or_default();
+                check_new_time(&current, time)?;
+                self.change_config(|config| {
+                    config.restarts.times.push(time);
+                    config.restarts.times.sort();
+                })
+            }
+            Command::RemoveRestartTime(time) => {
+                self.change_config(|config| config.restarts.times.retain(|kept| *kept != time))
             }
             Command::SetBackupKeep(keep) => {
                 ensure!((1..=100).contains(&keep), "that isn't a valid number of backups");
@@ -124,6 +146,7 @@ impl Service {
                 let link = properties::get(&properties, "resource-pack").and_then(Link::parse);
                 self.use_pack(&address, &link.context("there is no uploaded resource pack")?.checksum)
             }
+            Command::UseResourcePack(project) => self.use_modrinth_pack(&project),
             Command::CancelImport => {
                 self.drop_checked();
                 Ok(())
@@ -137,7 +160,19 @@ impl Service {
                 ensure!(!session::is_running(), "stop the server first");
                 addons::set_enabled(self.jar_type()?, &file, enabled)
             }
-            Command::InstallAddons(releases) => self.begin_install(releases),
+            Command::InstallAddons { world, releases } => self.begin_install(world, releases),
+            Command::SetPackEnabled { world, file, enabled } => {
+                let _job = self.claim("Changing a data pack", Needs::Both)?;
+                let partly = packs::find(&world, &file).is_ok_and(|path| packs::needs_restart(&path));
+                packs::set_enabled(&world, &file, enabled)?;
+                self.finish_pack_change(&world, if enabled { "Enabled" } else { "Disabled" }, file, partly)
+            }
+            Command::DeletePack { world, file } => {
+                let _job = self.claim("Deleting a data pack", Needs::Both)?;
+                let partly = packs::find(&world, &file).is_ok_and(|path| packs::needs_restart(&path));
+                packs::delete(&world, &file)?;
+                self.finish_pack_change(&world, "Removed", file, partly)
+            }
             Command::DeleteAddon(file) => {
                 let _job = self.claim("Deleting an add-on", Needs::Both)?;
                 ensure!(!session::is_running(), "stop the server first");
@@ -147,16 +182,48 @@ impl Service {
         }
     }
 
+    /// Applies a change to a data pack to the running server, and tells the user if that needs a
+    /// restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error in the same cases as [`Self::reload_packs`].
+    fn finish_pack_change(&self, world: &str, change: &str, file: String, partly: bool) -> Result<()> {
+        let name = packs::label(&file).to_string();
+        if self.reload_packs(world, change, &[file], partly)? {
+            self.say(Tone::Good, format!("{change} {name}{RESTART_HINT}"));
+        }
+        Ok(())
+    }
+
+    /// Lets players download a resource pack from Modrinth.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the version has no resource packs, the pack has no fitting version, a
+    /// request fails, or the options cannot be changed.
+    fn use_modrinth_pack(&self, project: &str) -> Result<()> {
+        let link = self.catalog.pack_link(&self.resource_pack_target()?, project)?;
+        let known = properties::get(&self.state().snapshot.properties, "resource-pack").is_some();
+        ensure!(known, "this version has no such setting");
+        let mut changes = self.pack_checksum(&link.sha1);
+        changes.insert("resource-pack".into(), link.url);
+        self.set_properties(changes)?;
+        if !link.needs.is_empty() {
+            self.say(Tone::Info, format!("{} only works fully for players who also have {}", link.title, link.needs.join(", ")));
+        }
+        Ok(())
+    }
+
     /// Adds a time of day for automatic backups.
     ///
     /// # Errors
     ///
     /// Returns an error if the time is already on the list, there would be more than
-    /// [`MAX_BACKUP_TIMES`], or the settings cannot be saved.
+    /// [`MAX_TIMES`], or the settings cannot be saved.
     fn add_backup_time(&self, added: ClockTime) -> Result<()> {
         let current = self.state().config.as_ref().map(|config| config.backups.times.clone()).unwrap_or_default();
-        ensure!(!current.contains(&added), "{added} is already on the list");
-        ensure!(current.len() < MAX_BACKUP_TIMES, "there can't be more than {MAX_BACKUP_TIMES} backup times");
+        check_new_time(&current, added)?;
         // A new time that already passed today starts tomorrow. A backup that is due stays due.
         if next_backup(&current) != Some(0) {
             self.note_backup_time()?;
@@ -199,8 +266,8 @@ impl Service {
     /// off, another job holds the side slot, the config cannot be saved, or an add-on cannot be
     /// deleted.
     fn switch(&self, jar_type: JarType, version: String, clear_addons: bool) -> Result<()> {
-        let target = self.target()?;
-        if target.jar_type == jar_type && target.version == version {
+        let current = self.state().config.as_ref().context("the config isn't available yet")?.server.clone();
+        if current.jar_type == jar_type && current.version == version {
             return Ok(());
         }
         // Keeps add-ons for the old version from being installed in the meantime

@@ -9,6 +9,7 @@ use ratatui::style::{Color, Modifier};
 
 use super::app::{App, Target, capitalized};
 use super::browser::Browser;
+use super::packs::{self, PacksPopup};
 use super::field::TextField;
 use super::theme::*;
 use super::time_picker::TimePicker;
@@ -68,6 +69,8 @@ pub enum Popup {
     Upload(UploadPopup),
     /// The search for plugins or mods.
     Browse(Browser),
+    /// The data packs of a world.
+    Packs(PacksPopup),
 }
 
 // The numbers of parts that are not rows, which are higher than the number of any row
@@ -134,13 +137,14 @@ impl Popup {
             Popup::NewWorld(form) => form.on_key(app, key),
             Popup::Upload(upload) => upload.on_key(app, key),
             Popup::Browse(browser) => browser.on_key(app, key),
+            Popup::Packs(packs) => packs.on_key(app, key),
         }
     }
 
     /// Returns whether the focused part accepts text.
     pub fn takes_text(&self) -> bool {
         match self {
-            Popup::Menu(_) | Popup::Confirm(_) | Popup::Time(_) => false,
+            Popup::Menu(_) | Popup::Confirm(_) | Popup::Time(_) | Popup::Packs(_) => false,
             Popup::Input(input) => input.focus == Focus::Field,
             Popup::Versions(_) => true,
             Popup::Browse(browser) => browser.takes_text(),
@@ -154,7 +158,7 @@ impl Popup {
     /// Handles a turn of the mouse wheel, given as an arrow key.
     pub fn on_scroll(&mut self, app: &mut App, key: KeyCode) -> Step {
         match self {
-            Popup::Menu(_) | Popup::Versions(_) => self.on_key(app, key),
+            Popup::Menu(_) | Popup::Versions(_) | Popup::Packs(_) => self.on_key(app, key),
             Popup::Time(picker) => picker.on_scroll(app, key),
             Popup::Browse(browser) => browser.on_scroll(app, key),
             Popup::Upload(upload) if upload.scrolls() => upload.on_key(app, key),
@@ -187,6 +191,7 @@ impl Popup {
             Popup::NewWorld(form) => form.on_click(app, index),
             Popup::Upload(upload) => upload.on_click(app, index),
             Popup::Browse(browser) => browser.on_click(app, index),
+            Popup::Packs(packs) => packs.on_click(app, index),
         }
     }
 
@@ -230,6 +235,9 @@ impl Popup {
             }
             Popup::NewWorld(form) if form.waiting && matches!(command, Command::CreateWorld(_)) => {
                 form.waiting = false;
+                if result.is_ok() && form.add_packs {
+                    app.popups.push(Popup::Packs(PacksPopup::new(&form.world.name)));
+                }
                 finish(app, &mut form.error, result)
             }
             Popup::Upload(upload) => upload.on_done(app, command, result),
@@ -244,7 +252,7 @@ impl Popup {
     /// Returns the keys that the popup uses, with what they do.
     pub fn keys(&self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Popup::Menu(_) => &[("▲ ▼", "move"), ("Enter", "choose"), ("Esc", "back")],
+            Popup::Menu(_) | Popup::Packs(_) => &[("▲ ▼", "move"), ("Enter", "choose"), ("Esc", "back")],
             Popup::Confirm(_) => &[("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "cancel")],
             Popup::Input(input) if input.focus == Focus::Field => FIELD_KEYS,
             Popup::Input(_) => BUTTON_KEYS,
@@ -286,6 +294,7 @@ impl Popup {
             Popup::NewWorld(form) => form.draw(app, buffer, area),
             Popup::Upload(upload) => upload.draw(app, buffer, area),
             Popup::Browse(browser) => browser.draw(app, buffer, area),
+            Popup::Packs(packs) => packs.draw(app, buffer, area),
         };
         app.targets.extend(targets.into_iter().map(|(area, index)| (area, Target::Popup(index))));
     }
@@ -345,7 +354,7 @@ fn paragraph(buffer: &mut Buffer, inner: Rect, y: u16, value: &str, color: Color
 }
 
 /// Highlights a row if it is focused.
-fn row(buffer: &mut Buffer, line: Rect, focused: bool) {
+pub fn row(buffer: &mut Buffer, line: Rect, focused: bool) {
     if focused {
         fill(buffer, line, ROW_SELECTED);
         text(buffer, line.x, line.y, 1, "▌", GRASS_LIGHT, false);
@@ -803,6 +812,10 @@ pub struct NewWorldForm {
     /// The focused row, where [`FORM_ROWS`] stands for the "Create" button and the number after it
     /// for the "Cancel" button.
     focus: usize,
+    /// Whether to open the data packs of the world after creating it.
+    add_packs: bool,
+    /// Whether the selected version has data packs.
+    has_packs: bool,
     /// Why the world was refused.
     error: Option<String>,
     /// Whether the world was sent and there is no answer yet.
@@ -810,14 +823,14 @@ pub struct NewWorldForm {
 }
 
 /// The number of rows with options.
-const FORM_ROWS: usize = 5;
+const FORM_ROWS: usize = 6;
 
 impl NewWorldForm {
     /// Creates an empty form.
     pub fn new(app: &App) -> Self {
         let kinds = WorldKind::available(&app.snapshot.released);
         let (name, seed) = Default::default();
-        Self { world: NewWorld::named(""), name, seed, kinds, focus: 0, error: None, waiting: false }
+        Self { world: NewWorld::named(""), name, seed, kinds, focus: 0, add_packs: false, has_packs: packs::supported(app), error: None, waiting: false }
     }
 
     /// Handles a key press.
@@ -866,6 +879,7 @@ impl NewWorldForm {
             }
             3 => self.world.structures = !self.world.structures,
             4 => self.world.hardcore = !self.world.hardcore,
+            5 => self.add_packs = self.has_packs && !self.add_packs,
             _ => {}
         }
     }
@@ -905,7 +919,7 @@ impl NewWorldForm {
         let note = self.error.as_deref().unwrap_or("It's generated the first time you start the server with it.");
         let inner = window(buffer, area, 58, 14 + wrap(note, 52).len() as u16, "Create world");
         let mut targets = vec![];
-        for (index, label) in ["Name", "Seed", "World type", "Structures", "Hardcore"].iter().enumerate() {
+        for (index, label) in ["Name", "Seed", "World type", "Structures", "Hardcore", "Data packs"].iter().enumerate() {
             let line = Rect::new(inner.x - 2, inner.y + 1 + index as u16, inner.width + 4, 1);
             let focused = index == self.focus;
             row(buffer, line, focused);
@@ -922,11 +936,18 @@ impl NewWorldForm {
                 }
                 2 => chooser(buffer, x, line.y, self.world.kind.label(), focused),
                 3 => toggle(buffer, x, line.y, self.world.structures),
-                _ => toggle(buffer, x, line.y, self.world.hardcore),
+                4 => toggle(buffer, x, line.y, self.world.hardcore),
+                _ if self.has_packs => {
+                    toggle(buffer, x, line.y, self.add_packs);
+                    text(buffer, x + 9, line.y, 24, "you choose them next", FAINT, false);
+                }
+                _ => {
+                    text(buffer, x, line.y, 32, "need Minecraft 1.13 or newer", FAINT, false);
+                }
             }
             targets.push((line, index));
         }
-        paragraph(buffer, inner, inner.y + 7, note, if self.error.is_some() { BAD } else { FAINT });
+        paragraph(buffer, inner, inner.y + 8, note, if self.error.is_some() { BAD } else { FAINT });
         let focus = (self.focus >= FORM_ROWS).then_some(self.focus == FORM_ROWS);
         targets.extend(buttons(buffer, inner, "Cancel", "Create", GREEN_SURFACE, focus));
         targets
@@ -940,6 +961,8 @@ impl NewWorldForm {
 pub struct UploadPopup {
     /// What the upload is supposed to contain.
     kind: UploadKind,
+    /// The world that a data pack is for, or an empty string.
+    world: String,
     /// The position of the selected upload.
     selected: usize,
     /// The upload being checked or reviewed.
@@ -975,6 +998,7 @@ impl UploadPopup {
     pub fn new(kind: UploadKind) -> Self {
         Self {
             kind,
+            world: String::new(),
             selected: 0,
             current: None,
             checking: false,
@@ -989,6 +1013,11 @@ impl UploadPopup {
             leaving: false,
             delete_focused: false,
         }
+    }
+
+    /// Creates the popup for something that is added to a world.
+    pub fn for_world(kind: UploadKind, world: &str) -> Self {
+        Self { world: world.into(), ..Self::new(kind) }
     }
 
     /// Follows the selected upload and its check in a new snapshot.
@@ -1017,7 +1046,7 @@ impl UploadPopup {
 
     /// Returns whether a text has to be entered for the import.
     fn has_field(&self) -> bool {
-        self.kind != UploadKind::Addon
+        matches!(self.kind, UploadKind::World | UploadKind::ResourcePack)
     }
 
     /// Returns whether the up and down keys scroll the remarks, as there are more than fit.
@@ -1027,7 +1056,7 @@ impl UploadPopup {
 
     /// Returns to the list of uploads.
     fn reset(&mut self) {
-        *self = Self::new(self.kind);
+        *self = Self::for_world(self.kind, &self.world);
     }
 
     /// Handles the outcome of a check or an import.
@@ -1097,11 +1126,11 @@ impl UploadPopup {
 
     /// Imports the checked upload if the entered text is valid.
     fn import(&mut self, app: &mut App) {
-        let text = self.field.value().trim().to_string();
+        let text = if self.kind == UploadKind::DataPack { self.world.clone() } else { self.field.value().trim().to_string() };
         let valid = match self.kind {
             UploadKind::World => worlds::check_name(&text),
             UploadKind::ResourcePack => pack::check_address(&text),
-            UploadKind::Addon => Ok(()),
+            UploadKind::Addon | UploadKind::DataPack => Ok(()),
         };
         if let Err(error) = valid {
             self.error = Some(capitalized(&error.to_string()));
@@ -1180,6 +1209,7 @@ impl UploadPopup {
             UploadKind::Addon if app.snapshot.config.as_ref().is_some_and(|config| config.server.jar_type == JarType::Fabric) => "Upload mods",
             UploadKind::Addon => "Upload plugins",
             UploadKind::ResourcePack => "Upload a resource pack",
+            UploadKind::DataPack => "Upload a data pack",
         };
         match &self.review {
             None => self.draw_waiting(app, buffer, area, title),
@@ -1192,7 +1222,7 @@ impl UploadPopup {
         const ROWS: usize = 5;
         let what = match self.kind {
             UploadKind::World => "Put a .zip or world folder in the upload folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
-            UploadKind::ResourcePack => "Put the pack in the upload folder, as a .zip or a folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
+            UploadKind::ResourcePack | UploadKind::DataPack => "Put the pack in the upload folder, as a .zip or a folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
             UploadKind::Addon => "Put .jar files, or a folder or .zip of them, in the upload folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
         };
         let inner = window(buffer, area, 62, 18, title);

@@ -29,6 +29,21 @@ const MAX_REQUEST: usize = 8 * 1024;
 /// How long a client can take to send its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What a pack is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackKind {
+    /// A resource pack, which changes how the game looks for players.
+    Resource,
+    /// A data pack, which changes a world.
+    Data,
+}
+
+impl std::fmt::Display for PackKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str(if *self == PackKind::Data { "data pack" } else { "resource pack" })
+    }
+}
+
 /// The link to a pack that mcserv offers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
@@ -81,17 +96,17 @@ pub fn check_address(address: &str) -> Result<()> {
     Ok(())
 }
 
-/// Checks an uploaded resource pack, and packs it into a zip file if it is a folder.
+/// Checks an uploaded pack, and packs it into a zip file if it is a folder.
 ///
 /// Returns the zip file, and the holding folder it is in if it had to be made. `progress` receives
 /// the number of bytes packed and the total.
 ///
 /// # Errors
 ///
-/// Returns an error if the upload is not a resource pack or cannot be packed.
-pub fn open(upload: &Path, progress: impl FnMut(u64, u64)) -> Result<(PathBuf, Option<PathBuf>)> {
+/// Returns an error if the upload is not a pack of this kind or cannot be packed.
+pub fn open(upload: &Path, kind: PackKind, progress: impl FnMut(u64, u64)) -> Result<(PathBuf, Option<PathBuf>)> {
     if !fs::symlink_metadata(upload).context("the upload is gone")?.is_dir() {
-        check(upload)?;
+        check(upload, kind)?;
         return Ok((upload.into(), None));
     }
     let is_pack = |folder: &PathBuf| folder.join("pack.mcmeta").is_file();
@@ -100,17 +115,17 @@ pub fn open(upload: &Path, progress: impl FnMut(u64, u64)) -> Result<(PathBuf, O
         entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).find(is_pack)
     };
     let folder = Some(upload.to_path_buf()).filter(is_pack).or_else(inner);
-    let folder = folder.context("this isn't a resource pack, it has no pack.mcmeta file")?;
+    let folder = folder.with_context(|| format!("this isn't a {kind}, it has no pack.mcmeta file"))?;
     let staging = archive::new_staging("pack")?;
     let file = staging.join("pack.zip");
-    // Players need the files at the top of the archive, without the folder and hidden files
+    // Minecraft needs the files at the top of the archive, without the folder and hidden files
     let rename = |name: &str| {
         let name = name.strip_prefix("pack/")?;
         (!name.split('/').any(|part| part.starts_with('.'))).then(|| name.to_string())
     };
     let result = archive::ensure_space(&staging, archive::folder_size(&folder))
         .and_then(|()| archive::pack(&[(folder, "pack".into())], &file, rename, progress))
-        .and_then(|()| check(&file));
+        .and_then(|()| check(&file, kind));
     if let Err(error) = result {
         fs::remove_dir_all(&staging).ok();
         return Err(error);
@@ -118,23 +133,26 @@ pub fn open(upload: &Path, progress: impl FnMut(u64, u64)) -> Result<(PathBuf, O
     Ok((file, Some(staging)))
 }
 
-/// Checks that a file is a resource pack.
+/// Checks that a file is a pack of this kind.
 ///
 /// # Errors
 ///
 /// Returns an error that tells what is wrong with the file.
-pub fn check(upload: &Path) -> Result<()> {
+pub fn check(upload: &Path, kind: PackKind) -> Result<()> {
     let metadata = fs::symlink_metadata(upload).context("the upload is gone")?;
     let is_zip = upload.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
-    ensure!(metadata.is_file() && is_zip, "a resource pack has to be a .zip file or a folder");
-    ensure!(metadata.len() <= MAX_SIZE, "the pack is bigger than 250 MB, which Minecraft doesn't download");
+    ensure!(metadata.is_file() && is_zip, "a {kind} has to be a .zip file or a folder");
+    ensure!(kind == PackKind::Data || metadata.len() <= MAX_SIZE, "the pack is bigger than 250 MB, which Minecraft doesn't download");
     let zip = ZipArchive::new(std::io::BufReader::new(File::open(upload)?)).context("the file is damaged or incomplete")?;
     if zip.index_for_name("pack.mcmeta").is_none() {
         if zip.file_names().flatten().any(|name| name.ends_with("/pack.mcmeta")) {
             bail!("the pack is inside a folder in the zip file, zip the files in that folder instead of the folder itself");
         }
-        bail!("this isn't a resource pack, it has no pack.mcmeta file");
+        bail!("this isn't a {kind}, it has no pack.mcmeta file");
     }
+    // A data pack can keep everything in folders for certain versions
+    let has_data = || zip.file_names().flatten().any(|name| name.starts_with("data/") || name.contains("/data/"));
+    ensure!(kind == PackKind::Resource || has_data(), "this isn't a data pack, it has no data folder. Resource packs go in the Settings tab.");
     Ok(())
 }
 
@@ -154,7 +172,7 @@ fn directory() -> Result<PathBuf> {
 /// Returns an error if [`check`] refuses the upload, the disk has too little space, or the file
 /// cannot be copied.
 pub fn install(upload: &Path) -> Result<String> {
-    check(upload)?;
+    check(upload, PackKind::Resource)?;
     let dir = directory()?;
     fs::create_dir_all(&dir)?;
     archive::ensure_space(&dir, fs::metadata(upload)?.len())?;

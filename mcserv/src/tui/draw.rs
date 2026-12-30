@@ -13,6 +13,7 @@ use super::tabs::{self, Act, COMMON, Control, Tab, control};
 use super::theme::*;
 use super::widgets::*;
 use crate::addons;
+use crate::modrinth::split_link;
 use crate::protocol::{Phase, Tone};
 use crate::provisioner::cfgmaker::JarType;
 use crate::server::log::clean;
@@ -747,7 +748,7 @@ fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     };
     let [top, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).spacing(gap).areas(area);
     let title = if jar_type == JarType::Fabric { "Mods" } else { "Plugins" };
-    let updates = app.updates().len();
+    let updates = app.updates(None).len();
     let columns = Layout::horizontal(vec![Constraint::Fill(1); if updates > 0 { 3 } else { 2 }]).spacing(1).split(top);
     item_button(app, buffer, columns[0], &format!("Find {title}"), GREEN_SURFACE, Act::BrowseAddons);
     item_button(app, buffer, columns[1], "Upload", STONE_SURFACE, Act::UploadAddon);
@@ -780,6 +781,24 @@ fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
 
 // ---- Settings ----
 
+/// Draws the row with the times of day for restarts.
+fn draw_restart_times(app: &App, buffer: &mut Buffer, line: Rect, focused: bool) {
+    let times = app.snapshot.config.as_ref().map(|config| config.restarts.times.clone()).unwrap_or_default();
+    let x = line.x + 25.min(line.width / 2);
+    let all = times.iter().map(|time| time.to_string()).collect::<Vec<_>>().join(", ");
+    let value = match times.len() {
+        0 => "Off".into(),
+        count if all.len() + 2 > usize::from(line.right().saturating_sub(x)) => format!("{count} times"),
+        _ => all,
+    };
+    text(buffer, line.x + 2, line.y, 20, "Restart daily at", if focused { TEXT } else { MUTED }, focused);
+    let end = text(buffer, x, line.y, line.right().saturating_sub(x), &value, TEXT, focused);
+    let hint = app.snapshot.next_restart.map_or_else(|| "Enter to set".into(), |left| format!("in {}", duration(left)));
+    if end + hint.len() as u16 + 4 <= line.right() {
+        text_right(buffer, line.right() - 2, line.y, &hint, FAINT, false);
+    }
+}
+
 /// Draws the Settings tab.
 fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
     let inner = panel(buffer, area, "Settings");
@@ -788,7 +807,7 @@ fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
     }
     let (common, advanced) = tabs::settings(app);
     let item = |(key, _): &(String, String)| Line::Item(Act::Property(key.clone()));
-    let mut lines = vec![Line::Heading("Common".into())];
+    let mut lines = vec![Line::Heading("Daily restarts".into()), Line::Item(Act::RestartTimes), Line::Gap, Line::Heading("Common".into())];
     lines.extend(common.into_iter().map(item));
     if !advanced.is_empty() {
         lines.extend([Line::Gap, Line::Item(Act::Advanced)]);
@@ -799,6 +818,7 @@ fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
     draw_list(app, buffer, row_area(inner), &lines, |app, buffer, line, act, focused| {
         let key = match act {
             Act::Property(key) => key,
+            Act::RestartTimes => return draw_restart_times(app, buffer, line, focused),
             _ => {
                 let arrow = if app.advanced_open { "▼" } else { "▶" };
                 text(buffer, line.x + 2, line.y, 40, &format!("Advanced {arrow}"), GOLD, true);
@@ -821,6 +841,10 @@ fn draw_settings(app: &mut App, buffer: &mut Buffer, area: Rect) {
             Control::Text if key == "resource-pack" && Link::parse(value).is_some() => {
                 let address = Link::parse(value).map(|link| link.address).unwrap_or_default();
                 text(buffer, x, line.y, room, &format!("Uploaded, from {address}"), TEXT, focused);
+            }
+            Control::Text if key == "resource-pack" && split_link(value).is_some() => {
+                let name = split_link(value).map(|(_, file)| clean(file.trim_end_matches(".zip"))).unwrap_or_default();
+                text(buffer, x, line.y, room, &format!("{name}, from Modrinth"), TEXT, focused);
             }
             Control::Text if value.is_empty() => {
                 text(buffer, x, line.y, room, "empty", FAINT, false);
@@ -981,6 +1005,8 @@ mod tests {
 
     use super::*;
     use crate::addons::Addon;
+    use crate::tui::popup::Popup;
+    use crate::worlds::packs::DataPack;
     use crate::modrinth::{Install, Origin, Page, Plan, Project};
     use crate::protocol::{Activity, Job, Review, Snapshot, Upload, UploadKind};
     use crate::provisioner::Version;
@@ -1006,6 +1032,7 @@ mod tests {
                     version: Some("1.21.11".into()),
                     hardcore: true,
                     backups: 2,
+                    packs: vec![],
                 })
                 .collect(),
             backups: vec![crate::worlds::backups::Backup { file: "a.zip".into(), time: "now".into(), size: 5, reason: None }],
@@ -1299,7 +1326,7 @@ mod tests {
         app.tab = Tab::Addons;
         app.snapshot.addons =
             vec![Addon { file: "b.jar".into(), name: "B".into(), version: "1".into(), size: 5, enabled: true }];
-        app.on_message(Message::Origins(Ok([("b.jar".into(), Origin { project: "b".into(), update: None })].into())));
+        app.on_message(Message::Origins(None, Ok([("b.jar".into(), Origin { project: "b".into(), update: None })].into())));
         for act in [Act::BrowseAddons, Act::UploadAddon, Act::UpdateAddons] {
             tabs::act(&mut app, act, 0);
             assert!(app.popups.is_empty());
@@ -1345,13 +1372,61 @@ mod tests {
             assert!(screen.contains(part), "{part}\n{screen}");
         }
         press(&mut app, &[KeyCode::Enter]);
-        let command = Command::InstallAddons(["a", "c", "d"].map(|id| format!("release {id}")).into());
+        let command = Command::InstallAddons { world: None, releases: ["a", "c", "d"].map(|id| format!("release {id}")).into() };
         assert_eq!(app.last_sent, Some(command.clone()));
         app.on_message(Message::Done(command.clone(), Err("no space".into())));
         assert!(render(&mut app, 64, 20).contains("No space"));
         press(&mut app, &[KeyCode::Enter]);
         app.on_message(Message::Done(command, Ok(())));
         assert!(app.popups.is_empty());
+    }
+
+    #[test]
+    fn worlds_have_data_packs() {
+        let mut app = app();
+        app.tab = Tab::Worlds;
+        let pack = |file: &str, enabled| DataPack { file: file.into(), size: 5, enabled };
+        app.snapshot.worlds[1].packs = (0..30).map(|index| pack(&format!("pack {index:02}.zip"), index != 1)).collect();
+        tabs::act(&mut app, Act::World("world 1".into()), 0);
+        assert!(render(&mut app, 64, 20).contains("Data packs (30)"));
+        press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+        app.receive_messages();
+        let origin = |update: Option<&str>| Origin { project: "p".into(), update: update.map(str::to_string) };
+        app.on_message(Message::Origins(Some("world 2".into()), Ok([("pack 03.zip".into(), origin(Some("9")))].into())));
+        assert!(app.updates(Some("world 1")).is_empty());
+        app.on_message(Message::Origins(Some("world 1".into()), Ok([("pack 00.zip".into(), origin(Some("2.0")))].into())));
+        for (width, height) in [(64, 20), (100, 34)] {
+            let screen = render(&mut app, width, height);
+            for part in ["Data packs of world 1", "Find on Modrinth", "+ Upload", "Update 1", "pack 00", "disabled", "update available"] {
+                assert!(screen.contains(part), "{part}\n{screen}");
+            }
+        }
+        press(&mut app, &[KeyCode::Up]);
+        assert!(render(&mut app, 64, 20).contains("▌ pack 29"));
+        press(&mut app, &[KeyCode::Enter, KeyCode::Enter]);
+        let command = Command::SetPackEnabled { world: "world 1".into(), file: "pack 29.zip".into(), enabled: false };
+        assert_eq!(app.last_sent, Some(command));
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        assert!(render(&mut app, 64, 20).contains("Find data packs for world 1"));
+    }
+
+    #[test]
+    fn new_worlds_can_open_their_data_packs() {
+        let mut app = app();
+        tabs::act(&mut app, Act::NewWorld, 0);
+        press(&mut app, &[KeyCode::Char('a'), KeyCode::BackTab, KeyCode::BackTab, KeyCode::BackTab, KeyCode::Enter]);
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("you choose them next"), "{screen}");
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        let Some(Command::CreateWorld(world)) = app.last_sent.clone() else { panic!("not created") };
+        app.on_message(Message::Done(Command::CreateWorld(world), Ok(())));
+        assert!(matches!(&app.popups[..], [Popup::Packs(packs)] if packs.world == "a"));
+        assert!(render(&mut app, 64, 20).contains("No data packs yet"));
+
+        app.popups.clear();
+        app.snapshot.released = "2017-09-18".into();
+        tabs::act(&mut app, Act::NewWorld, 0);
+        assert!(render(&mut app, 64, 20).contains("need Minecraft 1.13"));
     }
 
     #[test]
@@ -1362,8 +1437,8 @@ mod tests {
         app.snapshot.addons = vec![addon("a.jar", true), addon("b.jar", true), addon("c.jar.disabled", false)];
         assert!(!render(&mut app, 64, 20).contains("Update"));
         let origin = |id: &str| Origin { project: id.into(), update: Some("2.0".into()) };
-        app.on_message(Message::Origins(Ok([("a.jar".into(), origin("a")), ("c.jar.disabled".into(), origin("c"))].into())));
-        assert_eq!(app.updates(), ["a"]);
+        app.on_message(Message::Origins(None, Ok([("a.jar".into(), origin("a")), ("c.jar.disabled".into(), origin("c"))].into())));
+        assert_eq!(app.updates(None), ["a"]);
         let screen = render(&mut app, 64, 20);
         assert!(screen.contains("Update 1") && screen.contains("update available"), "{screen}");
         app.snapshot.phase = Phase::Stopped;
@@ -1557,6 +1632,33 @@ mod tests {
     }
 
     #[test]
+    fn resource_packs_come_from_modrinth() {
+        let mut app = app();
+        app.tab = Tab::Settings;
+        let url = "https://cdn.modrinth.com/data/b/versions/v/Low%20Fire.zip";
+        app.snapshot.properties.push(("resource-pack".into(), url.into()));
+        assert!(render(&mut app, 100, 30).contains("Low Fire, from Modrinth"));
+        tabs::act(&mut app, Act::Property("resource-pack".into()), 0);
+        assert!(render(&mut app, 64, 20).contains("Players download Low Fire.zip"));
+        press(&mut app, &[KeyCode::Enter]);
+        app.receive_messages();
+        let project = |id: &str| crate::modrinth::Project {
+            id: id.into(), slug: id.into(), title: format!("Pack {id}"), author: "x".into(), description: "Nice".into(),
+            downloads: 5, version: "1".into(), preview: false, size: 5,
+        };
+        let page = crate::modrinth::Page { projects: vec![project("a"), project("b")], next: None };
+        app.on_message(Message::Addons { query: String::new(), offset: 0, page: Ok(page) });
+        for (width, height) in [(64, 20), (110, 34)] {
+            let screen = render(&mut app, width, height);
+            assert!(["Find a resource pack", "Pack a", "in use", "Use this pack"].iter().all(|part| screen.contains(part)), "{screen}");
+        }
+        press(&mut app, &[KeyCode::Enter, KeyCode::Up, KeyCode::Down, KeyCode::Enter, KeyCode::Enter]);
+        assert_eq!(app.last_sent, Some(Command::UseResourcePack("b".into())));
+        app.on_message(Message::Done(Command::UseResourcePack("b".into()), Ok(())));
+        assert!(app.popups.is_empty());
+    }
+
+    #[test]
     fn resource_packs_have_a_menu() {
         let mut app = app();
         app.tab = Tab::Settings;
@@ -1566,13 +1668,32 @@ mod tests {
         tabs::act(&mut app, Act::Property("resource-pack".into()), 0);
         let screen = render(&mut app, 80, 24);
         assert!(screen.contains("Upload a pack") && screen.contains("Remove the pack"), "{screen}");
-        press(&mut app, &[KeyCode::Down, KeyCode::Enter, KeyCode::Home]);
+        press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Home]);
         app.on_paste("http://");
         press(&mut app, &[KeyCode::Enter]);
         assert!(render(&mut app, 80, 24).contains("without http://") && app.last_sent.is_none());
         press(&mut app, &[KeyCode::Backspace; 7]);
         press(&mut app, &[KeyCode::Enter]);
         assert_eq!(app.last_sent, Some(Command::SetPackAddress("play.example.com".into())));
+    }
+
+    #[test]
+    fn restart_times_are_added_and_removed() {
+        let mut app = app();
+        app.tab = Tab::Settings;
+        assert_eq!(app.focused(), Some(Act::RestartTimes));
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(render(&mut app, 64, 20).contains("Restart every day at"));
+        press(&mut app, &[KeyCode::Enter]);
+        let time: crate::schedule::ClockTime = "4:00".parse().unwrap();
+        assert_eq!(app.last_sent, Some(Command::AddRestartTime(time)));
+        app.on_message(Message::Done(Command::AddRestartTime(time), Ok(())));
+        app.snapshot.config.as_mut().unwrap().restarts.times = vec![time];
+        app.snapshot.next_restart = Some(7200);
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("Daily restarts") && screen.contains("4:00 AM") && screen.contains("in 2"), "{screen}");
+        press(&mut app, &[KeyCode::Enter, KeyCode::Down, KeyCode::Enter]);
+        assert_eq!(app.last_sent, Some(Command::RemoveRestartTime(time)));
     }
 
     #[test]
