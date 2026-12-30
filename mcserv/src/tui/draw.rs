@@ -1017,6 +1017,7 @@ mod tests {
 
     use super::*;
     use crate::addons::Addon;
+    use crate::tui::packs::PacksPopup;
     use crate::tui::popup::Popup;
     use crate::worlds::packs::DataPack;
     use crate::modrinth::{Install, Origin, Page, Plan, Project};
@@ -1420,6 +1421,41 @@ mod tests {
         assert_eq!(app.last_sent, Some(command));
         press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
         assert!(render(&mut app, 64, 20).contains("Find data packs for world 1"));
+    }
+
+    #[test]
+    fn data_packs_offer_a_restart() {
+        let mut app = app();
+        let pack = |file: &str| DataPack { file: file.into(), size: 5, enabled: true };
+        app.snapshot.worlds[0].packs = vec![pack("a.zip"), pack("b.zip")];
+        app.snapshot.worlds[1].packs = vec![pack("c.zip")];
+        app.popups.push(Popup::Packs(PacksPopup::new("world 0")));
+        press(&mut app, &[KeyCode::Up, KeyCode::Char('r')]);
+        assert!(!render(&mut app, 64, 20).contains("Restart now") && app.last_sent.is_none());
+
+        // The selection stays on the same pack
+        app.snapshot.restart_needed = true;
+        app.receive_messages();
+        for (width, height) in [(64, 20), (100, 34)] {
+            let screen = render(&mut app, width, height);
+            assert!(screen.contains("Restart now to apply") && screen.contains("▌ b "), "{screen}");
+        }
+        press(&mut app, &[KeyCode::Char('r')]);
+        let restart = Command::Restart { accept_risk: false };
+        assert_eq!(app.last_sent.take(), Some(restart.clone()));
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        assert_eq!(app.last_sent.take(), Some(restart));
+        assert!(matches!(&app.popups[..], [Popup::Packs(_)]));
+
+        // Players online are a reason to ask first
+        app.snapshot.players = Some(crate::server::ping::Players { online: 2, max: 20 });
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(render(&mut app, 64, 20).contains("2 players are online") && app.last_sent.is_none());
+
+        // A world that the server doesn't use has nothing to restart for
+        app.popups = vec![Popup::Packs(PacksPopup::new("world 1"))];
+        app.receive_messages();
+        assert!(!render(&mut app, 64, 20).contains("Restart now"));
     }
 
     #[test]

@@ -206,8 +206,10 @@ impl Popup {
 
     /// Handles the passing of time.
     pub fn on_tick(&mut self, app: &App) -> Step {
-        if let Popup::Browse(browser) = self {
-            browser.on_tick(app);
+        match self {
+            Popup::Browse(browser) => browser.on_tick(app),
+            Popup::Packs(packs) => packs.on_tick(app),
+            _ => {}
         }
         Step::Stay
     }
