@@ -8,11 +8,11 @@ use ratatui::style::{Color, Modifier};
 use super::app::{App, Target, capitalized};
 use super::field::TextField;
 use super::theme::*;
+use super::time_picker::TimePicker;
 use super::widgets::*;
 use crate::protocol::{Command, Review, UploadKind};
 use crate::provisioner::Version;
 use crate::provisioner::cfgmaker::JarType;
-use crate::schedule::parse_times;
 use crate::server::pack;
 use crate::server::players::List;
 use crate::worlds::archive::size_text;
@@ -55,6 +55,8 @@ pub enum Popup {
     Confirm(Confirm),
     /// A single line of text to enter.
     Input(Input),
+    /// The picker for a time of day.
+    Time(TimePicker),
     /// The version picker.
     Versions(VersionPicker),
     /// The form for a new world.
@@ -66,9 +68,9 @@ pub enum Popup {
 // The numbers of parts that are not rows, which are higher than the number of any row
 
 /// The button that cancels.
-const NO: usize = 10_000;
+pub const NO: usize = 10_000;
 /// The button that goes ahead.
-const YES: usize = 10_001;
+pub const YES: usize = 10_001;
 /// The switch in the version picker.
 const SWITCH: usize = 10_002;
 /// The text field.
@@ -76,7 +78,7 @@ const FIELD: usize = 10_003;
 
 /// The focused part of a popup with buttons.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Focus {
+pub enum Focus {
     /// The text field.
     Field,
     /// The button that goes ahead.
@@ -89,7 +91,7 @@ impl Focus {
     /// Moves the focus with an arrow key or Tab. Other keys leave it where it is.
     ///
     /// Left and right only move between the buttons, as the field uses them for its cursor.
-    fn moved(self, key: KeyCode, has_field: bool) -> Self {
+    pub fn moved(self, key: KeyCode, has_field: bool) -> Self {
         let next = match (self, key) {
             (Focus::Field, KeyCode::Down | KeyCode::Up | KeyCode::Tab) => Focus::Yes,
             (Focus::Field, KeyCode::BackTab) => Focus::No,
@@ -106,7 +108,7 @@ impl Focus {
     }
 
     /// Returns which button is focused, as [`buttons`] expects it.
-    fn button(self) -> Option<bool> {
+    pub fn button(self) -> Option<bool> {
         match self {
             Focus::Field => None,
             Focus::Yes => Some(true),
@@ -122,6 +124,7 @@ impl Popup {
             Popup::Menu(menu) => menu.on_key(app, key),
             Popup::Confirm(confirm) => confirm.on_key(app, key),
             Popup::Input(input) => input.on_key(app, key),
+            Popup::Time(picker) => picker.on_key(app, key),
             Popup::Versions(picker) => picker.on_key(app, key),
             Popup::NewWorld(form) => form.on_key(app, key),
             Popup::Upload(upload) => upload.on_key(app, key),
@@ -131,7 +134,7 @@ impl Popup {
     /// Returns whether the focused part accepts text.
     pub fn takes_text(&self) -> bool {
         match self {
-            Popup::Menu(_) | Popup::Confirm(_) => false,
+            Popup::Menu(_) | Popup::Confirm(_) | Popup::Time(_) => false,
             Popup::Input(input) => input.focus == Focus::Field,
             Popup::Versions(_) => true,
             Popup::NewWorld(form) => form.focus < 2,
@@ -145,6 +148,7 @@ impl Popup {
     pub fn on_scroll(&mut self, app: &mut App, key: KeyCode) -> Step {
         match self {
             Popup::Menu(_) | Popup::Versions(_) => self.on_key(app, key),
+            Popup::Time(picker) => picker.on_scroll(app, key),
             _ => Step::Stay,
         }
     }
@@ -165,6 +169,7 @@ impl Popup {
                     Step::Stay
                 }
             },
+            Popup::Time(picker) => picker.on_click(app, index),
             Popup::Versions(picker) if index == SWITCH => picker.on_key(app, KeyCode::Tab),
             Popup::Versions(picker) => {
                 picker.selected = index;
@@ -201,6 +206,10 @@ impl Popup {
                 input.focus = Focus::Field;
                 finish(app, &mut input.error, result)
             }
+            Popup::Time(picker) if picker.sent.as_ref() == Some(command) => {
+                picker.sent = None;
+                finish(app, &mut picker.error, result)
+            }
             Popup::NewWorld(form) if form.waiting && matches!(command, Command::CreateWorld(_)) => {
                 form.waiting = false;
                 finish(app, &mut form.error, result)
@@ -217,6 +226,10 @@ impl Popup {
             Popup::Confirm(_) => &[("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "cancel")],
             Popup::Input(input) if input.focus == Focus::Field => FIELD_KEYS,
             Popup::Input(_) => BUTTON_KEYS,
+            Popup::Time(picker) if picker.in_columns() => {
+                &[("▲ ▼", "change"), ("◀ ▶", "move"), ("Tab", "next"), ("Enter", "add"), ("Esc", "cancel")]
+            }
+            Popup::Time(_) => BUTTON_KEYS,
             Popup::Versions(_) => &[("Type", "search"), ("▲ ▼", "move"), ("Tab", "snapshots"), ("Enter", "choose"), ("Esc", "back")],
             Popup::NewWorld(form) if form.focus < 2 => &[("▲ ▼", "move"), ("◀ ▶", "cursor"), ("Enter", "next"), ("Esc", "cancel")],
             Popup::NewWorld(form) if form.focus < FORM_ROWS => &[("▲ ▼", "move"), ("◀ ▶", "change"), ("Esc", "cancel")],
@@ -244,6 +257,7 @@ impl Popup {
             Popup::Menu(menu) => menu.draw(buffer, area),
             Popup::Confirm(confirm) => confirm.draw(buffer, area),
             Popup::Input(input) => input.draw(buffer, area),
+            Popup::Time(picker) => picker.draw(app, buffer, area),
             Popup::Versions(picker) => picker.draw(app, buffer, area),
             Popup::NewWorld(form) => form.draw(app, buffer, area),
             Popup::Upload(upload) => upload.draw(app, buffer, area),
@@ -278,17 +292,17 @@ fn dimmed(color: Color) -> Color {
 }
 
 /// The clickable areas of a popup, with the number of each part.
-type Targets = Vec<(Rect, usize)>;
+pub type Targets = Vec<(Rect, usize)>;
 
 /// Draws an empty window in the center of an area, and returns the space inside it.
-fn window(buffer: &mut Buffer, area: Rect, width: u16, height: u16, title: &str) -> Rect {
+pub fn window(buffer: &mut Buffer, area: Rect, width: u16, height: u16, title: &str) -> Rect {
     panel(buffer, area.centered(Constraint::Length(width), Constraint::Length(height)), title)
 }
 
 /// Draws a pair of buttons at the bottom of a window.
 ///
 /// `yes_focused` tells which one is focused, if either is.
-fn buttons(buffer: &mut Buffer, inner: Rect, no: &str, yes: &str, surface: Surface, yes_focused: Option<bool>) -> Targets {
+pub fn buttons(buffer: &mut Buffer, inner: Rect, no: &str, yes: &str, surface: Surface, yes_focused: Option<bool>) -> Targets {
     let row = Rect::new(inner.x, inner.bottom().saturating_sub(3), inner.width, 3);
     let [no_area, yes_area] = Layout::horizontal([Constraint::Fill(1); 2]).spacing(2).areas(row);
     button(buffer, no_area, no, STONE_SURFACE, yes_focused == Some(false));
@@ -468,8 +482,6 @@ pub enum InputKind {
     AddPlayer,
     /// The new name for the world with this name.
     RenameWorld(String),
-    /// The times of day to add for automatic backups.
-    BackupTimes,
     /// The number of backups to keep.
     BackupKeep,
     /// The value of this option in `server.properties`.
@@ -559,9 +571,6 @@ impl Input {
             InputKind::RenameWorld(from) => {
                 worlds::check_name(value).map_err(|error| capitalized(&error.to_string()))?;
                 Command::RenameWorld { from: from.clone(), to: value.into() }
-            }
-            InputKind::BackupTimes => {
-                Command::AddBackupTimes(parse_times(value).map_err(|error| capitalized(&error.to_string()))?)
             }
             InputKind::BackupKeep => {
                 let keep = value.parse().ok().filter(|keep| (1..=100).contains(keep)).ok_or("Enter a number from 1 to 100")?;

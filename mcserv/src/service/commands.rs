@@ -80,7 +80,7 @@ impl Service {
             Command::ShowSnapshots { jar_type, shown } => {
                 self.change_config(|config| config.snapshots.set(jar_type, shown))
             }
-            Command::AddBackupTimes(times) => self.add_backup_times(times),
+            Command::AddBackupTime(time) => self.add_backup_time(time),
             Command::RemoveBackupTime(time) => {
                 self.change_config(|config| config.backups.times.retain(|kept| *kept != time))
             }
@@ -138,25 +138,23 @@ impl Service {
         }
     }
 
-    /// Adds times of day for automatic backups.
+    /// Adds a time of day for automatic backups.
     ///
     /// # Errors
     ///
-    /// Returns an error if there would be more than [`MAX_BACKUP_TIMES`], or the settings cannot be
-    /// saved.
-    fn add_backup_times(&self, added: Vec<ClockTime>) -> Result<()> {
+    /// Returns an error if the time is already on the list, there would be more than
+    /// [`MAX_BACKUP_TIMES`], or the settings cannot be saved.
+    fn add_backup_time(&self, added: ClockTime) -> Result<()> {
         let current = self.state().config.as_ref().map(|config| config.backups.times.clone()).unwrap_or_default();
-        let mut times = [current.clone(), added.clone()].concat();
-        times.sort();
-        times.dedup();
-        ensure!(times.len() <= MAX_BACKUP_TIMES, "there can't be more than {MAX_BACKUP_TIMES} backup times");
+        ensure!(!current.contains(&added), "{added} is already on the list");
+        ensure!(current.len() < MAX_BACKUP_TIMES, "there can't be more than {MAX_BACKUP_TIMES} backup times");
         // A new time that already passed today starts tomorrow. A backup that is due stays due.
         if next_backup(&current) != Some(0) {
             self.note_backup_time()?;
         }
         self.change_config(|config| {
             let times = &mut config.backups.times;
-            times.extend(added);
+            times.push(added);
             times.sort();
             times.dedup();
         })

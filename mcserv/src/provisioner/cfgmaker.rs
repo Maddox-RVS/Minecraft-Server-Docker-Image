@@ -173,7 +173,7 @@ mod tests {
     fn config_survives_a_round_trip() {
         let mut config: Config = toml::from_str("[server]\nversion = \"26.4.1\"\njar_type = \"paper\"").unwrap();
         config.snapshots.set(JarType::Paper, true);
-        config.backups.times = crate::schedule::parse_times("4:00, 16:30").unwrap();
+        config.backups.times = ["4:00", "16:30"].map(|time| time.parse().unwrap()).into();
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
         assert!(config.snapshots.get(JarType::Paper) && !config.snapshots.get(JarType::Vanilla));
