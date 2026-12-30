@@ -422,6 +422,7 @@ pub fn refresh(service: &Service) {
     let worlds = worlds::list(&active, running).unwrap_or_default();
     let backups = backups::list(&active);
     let addons = server.as_ref().map(|server| addons::list(server.jar_type)).unwrap_or_default();
+    let addon_count = addons::count();
     let uploads = service.scan_uploads();
     let downloads = service.watch_downloads();
     let next_backup = next_backup(config.as_ref().map_or(&[], |config| &config.backups.times));
@@ -449,6 +450,7 @@ pub fn refresh(service: &Service) {
     snapshot.next_backup = next_backup;
     snapshot.clock = schedule::clock();
     snapshot.addons = addons;
+    snapshot.addon_count = addon_count;
     snapshot.uploads = uploads;
     snapshot.downloads = downloads;
     snapshot.properties = settings;

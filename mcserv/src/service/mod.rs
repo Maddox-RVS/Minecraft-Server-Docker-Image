@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::addons;
+use crate::modrinth::{Catalog, Installed, Origin, Plan, Target};
 use crate::protocol::{Activity, Job, Phase, Request, Response, Review, Snapshot, Tone, Usage};
 use crate::provisioner::cfgmaker::{self, Config, JarType};
 use crate::provisioner::jarfinder::JarVersion;
@@ -48,6 +49,8 @@ pub struct Service {
     log: Mutex<LogBuffer>,
     /// The version lists that were downloaded.
     versions: Mutex<VersionCache>,
+    /// The connection to Modrinth.
+    catalog: Catalog,
     /// Whether the container is stopping.
     stopping: AtomicBool,
 }
@@ -212,6 +215,7 @@ impl Service {
             state: Mutex::default(),
             log: Mutex::default(),
             versions: Mutex::default(),
+            catalog: Catalog::default(),
             stopping: AtomicBool::new(false),
         }
     }
@@ -258,6 +262,46 @@ impl Service {
                 self.state().config_error = Some(error);
             }
         }
+    }
+
+    /// Returns the software and version that add-ons have to work with.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the config is not available.
+    fn target(&self) -> Result<Target> {
+        let state = self.state();
+        let server = &state.config.as_ref().context("the config isn't available yet")?.server;
+        Ok(Target { jar_type: server.jar_type, version: server.version.clone() })
+    }
+
+    /// Returns where the installed add-ons come from, by file name. Those that Modrinth does not
+    /// know are left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for Vanilla, or if a request fails.
+    fn origins(&self, target: &Target) -> Result<HashMap<String, Origin>> {
+        let folder = addons::directory(target.jar_type)?;
+        let files: Vec<PathBuf> = addons::list(target.jar_type).iter().map(|addon| folder.join(&addon.file)).collect();
+        let origins = self.catalog.origins(target, &files)?;
+        let named = |(path, origin): (PathBuf, Origin)| Some((path.file_name()?.to_str()?.to_string(), origin));
+        Ok(origins.into_iter().filter_map(named).collect())
+    }
+
+    /// Works out what to install for a choice of projects on Modrinth.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for Vanilla, or if a request fails.
+    fn plan(&self, projects: &[String]) -> Result<Plan> {
+        let target = self.target()?;
+        let origins = self.origins(&target)?;
+        let installed: Vec<Installed> = addons::list(target.jar_type)
+            .into_iter()
+            .filter_map(|addon| Some(Installed { project: origins.get(&addon.file)?.project.clone(), enabled: addon.enabled }))
+            .collect();
+        self.catalog.plan(&target, projects, &installed)
     }
 
     /// Changes the settings and saves them.
@@ -352,6 +396,20 @@ impl Service {
             },
             Request::Usage { command } => match self.usage(&command) {
                 Ok(usage) => Response::Usage(usage),
+                Err(error) => Response::Error(format!("{error:#}")),
+            },
+            Request::SearchAddons { query, offset } => {
+                match self.target().and_then(|target| self.catalog.search(&target, &query, offset)) {
+                    Ok(page) => Response::Addons(page),
+                    Err(error) => Response::Error(format!("{error:#}")),
+                }
+            }
+            Request::PlanAddons { projects } => match self.plan(&projects) {
+                Ok(plan) => Response::AddonPlan(plan),
+                Err(error) => Response::Error(format!("{error:#}")),
+            },
+            Request::AddonOrigins => match self.target().and_then(|target| self.origins(&target)) {
+                Ok(origins) => Response::AddonOrigins(origins),
                 Err(error) => Response::Error(format!("{error:#}")),
             },
             Request::Do(_) if self.is_stopping() => Response::Error("the container is stopping".into()),

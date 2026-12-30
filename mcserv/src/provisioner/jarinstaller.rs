@@ -106,6 +106,6 @@ pub fn install_jar(
 }
 
 /// Formats bytes as lowercase hexadecimal.
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
