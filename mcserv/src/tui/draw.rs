@@ -1260,14 +1260,16 @@ mod tests {
         let mut app = app();
         app.tab = Tab::Backups;
         press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
-        app.on_paste("25:00");
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("Back up every day at") && screen.contains("Add"), "{screen}");
         press(&mut app, &[KeyCode::Enter]);
-        assert!(render(&mut app, 64, 20).contains("isn't a time") && app.working == 0);
-        press(&mut app, &[KeyCode::Backspace; 5]);
-        app.on_paste("4:00, 6pm");
+        let times: Vec<crate::schedule::ClockTime> = ["4:00", "18:00"].map(|time| time.parse().unwrap()).into();
+        let add = Command::AddBackupTime(times[0]);
+        assert_eq!(app.last_sent, Some(add.clone()));
+        app.on_message(Message::Done(add.clone(), Err("4:00 AM is already on the list".into())));
+        assert!(render(&mut app, 64, 20).contains("already on the list"));
         press(&mut app, &[KeyCode::Enter]);
-        let Some(Command::AddBackupTimes(times)) = app.last_sent.clone() else { panic!("nothing was sent") };
-        app.on_message(Message::Done(Command::AddBackupTimes(times.clone()), Ok(())));
+        app.on_message(Message::Done(add, Ok(())));
         assert!(app.popups.is_empty());
 
         app.snapshot.config.as_mut().unwrap().backups.times = times.clone();

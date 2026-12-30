@@ -7,6 +7,7 @@ mod field;
 mod popup;
 mod tabs;
 mod theme;
+mod time_picker;
 mod widgets;
 
 use std::io::{IsTerminal, stdin, stdout};

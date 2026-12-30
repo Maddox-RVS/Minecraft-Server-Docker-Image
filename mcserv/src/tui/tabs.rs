@@ -2,6 +2,7 @@
 
 use super::app::App;
 use super::popup::{Choice, Confirm, Entry, Input, InputKind, Menu, NewWorldForm, Popup, UploadPopup, VersionPicker};
+use super::time_picker::TimePicker;
 use crate::addons;
 use crate::protocol::{Command, Phase, Tone, UploadKind};
 use crate::provisioner::cfgmaker::JarType;
@@ -467,8 +468,7 @@ fn backup_menu(app: &mut App, file: &str) {
 
 /// Opens the menu of the backup times, or the popup that adds the first one.
 fn times_menu(app: &mut App) {
-    let hint = format!("For example 4 am or 6:00 am, 6:30 pm. It is now {}.", app.snapshot.clock);
-    let add = Input::popup("Back up every day at", &hint, "", InputKind::BackupTimes);
+    let add = Popup::Time(TimePicker::new());
     let times = app.snapshot.config.as_ref().map(|config| config.backups.times.clone()).unwrap_or_default();
     if times.is_empty() {
         return app.popups.push(add);

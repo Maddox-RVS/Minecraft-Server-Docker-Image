@@ -145,8 +145,8 @@ pub enum Command {
     DownloadWorld(String),
     /// Backs up the active world.
     BackUp,
-    /// Adds times of day at which the active world is backed up.
-    AddBackupTimes(Vec<ClockTime>),
+    /// Adds a time of day at which the active world is backed up.
+    AddBackupTime(ClockTime),
     /// Removes a time of day for backups.
     RemoveBackupTime(ClockTime),
     /// Changes the number of backups to keep per world.

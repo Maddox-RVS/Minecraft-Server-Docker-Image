@@ -65,6 +65,11 @@ impl fmt::Display for ClockTime {
 }
 
 impl ClockTime {
+    /// Returns the time for an hour from 1 to 12 and a minute, before or after noon.
+    pub fn from_halves(hour: i8, minute: i8, afternoon: bool) -> Self {
+        Self { hour: hour % 12 + if afternoon { 12 } else { 0 }, minute }
+    }
+
     /// Returns the moment of this time on a date.
     ///
     /// When the clock is changed that day, a time that is skipped moves forward by the length of
@@ -72,15 +77,6 @@ impl ClockTime {
     fn on(self, date: Date, zone: &TimeZone) -> Option<Timestamp> {
         zone.to_timestamp(date.at(self.hour, self.minute, 0, 0)).ok()
     }
-}
-
-/// Reads several times that are separated by commas.
-///
-/// # Errors
-///
-/// Returns an error if one of them is not a time.
-pub fn parse_times(text: &str) -> Result<Vec<ClockTime>> {
-    text.split(',').map(str::parse).collect()
 }
 
 /// Returns the first moment after `since` at which one of the times comes around.
@@ -108,7 +104,7 @@ mod tests {
     use super::*;
 
     fn times(text: &str) -> Vec<ClockTime> {
-        parse_times(text).unwrap()
+        text.split(',').map(|time| time.parse().unwrap()).collect()
     }
 
     #[test]
@@ -129,7 +125,6 @@ mod tests {
         for text in ["", "24:00", "4:60", "13pm", "0am", "4:5", "430", "-4:00", "+4:00", "pm", "4:00:00", "é:00", "noon"] {
             assert_eq!(read(text), None, "{text}");
         }
-        assert!(parse_times("4:00,").is_err());
         let shown = times("0:05, 11:59, 12:00, 23:30").iter().map(ClockTime::to_string).collect::<Vec<_>>();
         assert_eq!(shown, ["12:05 AM", "11:59 AM", "12:00 PM", "11:30 PM"]);
     }
