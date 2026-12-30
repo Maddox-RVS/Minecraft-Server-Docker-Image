@@ -117,8 +117,9 @@ pub struct Console {
     pub lines: Vec<String>,
     /// The command that is being typed.
     pub input: TextField,
-    /// The suggestion that was inserted last, while Tab or the arrow keys go through them.
-    pub completion: Option<Completion>,
+    /// The position of the highlighted suggestion, which Tab inserts. It can be beyond the last one
+    /// after the list got shorter.
+    pub highlighted: usize,
     /// How the commands of the running server are used.
     usages: Usages,
     /// The command whose usage was requested last, and when.
@@ -131,14 +132,6 @@ pub struct Console {
     recalled: Option<usize>,
     /// The text that was being typed when the first command was brought back.
     draft: String,
-}
-
-/// The suggestions that Tab and the arrow keys go through.
-pub struct Completion {
-    /// The suggestions for the text as it was before the first one was inserted.
-    pub suggestions: Suggestions,
-    /// The position of the inserted suggestion.
-    pub selected: usize,
 }
 
 /// A part of the screen that reacts to a click.
@@ -421,12 +414,10 @@ impl App {
 
     /// Returns whether the up and down keys choose a suggestion instead of an earlier command.
     ///
-    /// They do for text that starts with a slash, and while a suggestion is selected. A command that
-    /// was brought back from the history has to be edited first, so that the keys can move past it.
+    /// They do while there are suggestions. A command that was brought back from the history has to be
+    /// edited first, so that the keys can move past it.
     pub fn arrows_choose(&self) -> bool {
-        let console = &self.console;
-        let typed_slash = || console.input.value().starts_with('/') && !self.suggestions().words.is_empty();
-        console.recalled.is_none() && (console.completion.is_some() || typed_slash())
+        self.console.recalled.is_none() && !self.suggestions().words.is_empty()
     }
 
     /// Requests the usage that is missing for suggestions, in the background.
@@ -622,7 +613,7 @@ impl App {
                 KeyCode::Char('c') => self.quit = true,
                 KeyCode::Char('u') if self.popups.is_empty() && self.tab == Tab::Console => {
                     self.console.input = TextField::default();
-                    self.console.completion = None;
+                    self.console.highlighted = 0;
                     self.console.recalled = None;
                 }
                 _ => {}
@@ -634,7 +625,7 @@ impl App {
         }
         match key.code {
             KeyCode::Tab | KeyCode::BackTab if self.tab == Tab::Console && !self.console.input.is_empty() => {
-                self.complete(if key.code == KeyCode::Tab { 1 } else { -1 });
+                if key.code == KeyCode::Tab { self.complete() } else { self.highlight(-1) }
             }
             KeyCode::Tab => self.open_tab(self.tab.next(1, tabs::jar_type(self))),
             KeyCode::BackTab => self.open_tab(self.tab.next(-1, tabs::jar_type(self))),
@@ -673,34 +664,28 @@ impl App {
         }
     }
 
-    /// Inserts a suggestion for the word at the cursor, or replaces it with the one `step` places
-    /// further.
-    fn complete(&mut self, step: isize) {
-        let (word, new, only) = match &mut self.console.completion {
-            Some(completion) => {
-                let words = &completion.suggestions.words;
-                let old = completion.selected;
-                completion.selected = (old as isize + step).rem_euclid(words.len() as isize) as usize;
-                (words[old].word.clone(), words[completion.selected].word.clone(), false)
-            }
-            None => {
-                let suggestions = self.suggestions();
-                let count = suggestions.words.len();
-                if count == 0 {
-                    return;
-                }
-                let selected = if step < 0 { count - 1 } else { 0 };
-                let word = completion::current_word(self.console.input.before_cursor());
-                let word = if self.console.input.before_cursor() == word { word.trim_start_matches('/') } else { word };
-                let (word, new) = (word.to_string(), suggestions.words[selected].word.clone());
-                self.console.completion = (count > 1).then_some(Completion { suggestions, selected });
-                (word, new, count == 1)
-            }
-        };
+    /// Moves the highlight through the suggestions, and around the ends. The text stays as it is.
+    fn highlight(&mut self, step: isize) {
+        let count = self.suggestions().words.len();
+        if count > 0 {
+            let highlighted = self.console.highlighted.min(count - 1) as isize;
+            self.console.highlighted = (highlighted + step).rem_euclid(count as isize) as usize;
+        }
+    }
+
+    /// Replaces the word at the cursor with the highlighted suggestion.
+    fn complete(&mut self) {
+        let words = self.suggestions().words;
+        let Some(suggestion) = words.get(self.console.highlighted.min(words.len().saturating_sub(1))) else { return };
+        let before = self.console.input.before_cursor();
+        let word = completion::current_word(before);
+        let word = if before == word { word.trim_start_matches('/') } else { word };
+        let typed = word.chars().count();
+        self.console.input.replace_before_cursor(typed, &suggestion.word);
+        self.console.highlighted = 0;
         self.console.recalled = None;
-        self.console.input.replace_before_cursor(word.chars().count(), &new);
-        // The next word can follow right away if there is nothing else to choose from
-        if only && self.console.input.before_cursor() == self.console.input.value() {
+        // The next word can follow right away
+        if self.console.input.before_cursor() == self.console.input.value() {
             self.console.input.on_key(KeyCode::Char(' '));
         }
     }
@@ -708,11 +693,11 @@ impl App {
     /// Handles a key press in the Console tab.
     fn on_console_key(&mut self, key: KeyCode) {
         if matches!(key, KeyCode::Up | KeyCode::Down) && self.arrows_choose() {
-            return self.complete(if key == KeyCode::Down { 1 } else { -1 });
+            return self.highlight(if key == KeyCode::Down { 1 } else { -1 });
         }
         let console = &mut self.console;
         if !matches!(key, KeyCode::PageUp | KeyCode::PageDown) {
-            console.completion = None;
+            console.highlighted = 0;
         }
         let recall = |console: &mut Console, index: Option<usize>| {
             console.recalled = index;

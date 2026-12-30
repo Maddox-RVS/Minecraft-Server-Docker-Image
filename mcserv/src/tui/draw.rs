@@ -465,15 +465,9 @@ fn draw_console(app: &App, buffer: &mut Buffer, area: Rect) {
 /// Draws the suggestions for the typed command over the bottom of an area.
 fn draw_suggestions(app: &App, buffer: &mut Buffer, area: Rect) {
     const ROWS: usize = 8;
-    let current;
-    let (suggestions, selected) = match &app.console.completion {
-        Some(completion) => (&completion.suggestions, Some(completion.selected)),
-        None => {
-            current = app.suggestions();
-            (&current, None)
-        }
-    };
+    let suggestions = app.suggestions();
     let (words, values) = (&suggestions.words, &suggestions.values);
+    let highlighted = app.console.highlighted.min(words.len().saturating_sub(1));
     if words.is_empty() && values.is_empty() {
         return;
     }
@@ -482,15 +476,14 @@ fn draw_suggestions(app: &App, buffer: &mut Buffer, area: Rect) {
     let list = Rect { height: area.bottom() - list.y, ..list };
     let inner = panel(buffer, list, "Suggestions");
     if words.len() > 1 {
-        let keys = if app.arrows_choose() { "▲ ▼ or Tab" } else { "Tab" };
-        text_right(buffer, list.right() - 2, list.y, &format!(" {keys} to choose from {} ", words.len()), MUTED, false);
+        text_right(buffer, list.right() - 2, list.y, &format!(" {} of {} ", highlighted + 1, words.len()), MUTED, false);
     }
-    let first = selected.map_or(0, |selected| (selected + 1).saturating_sub(rows));
+    let first = (highlighted + 1).saturating_sub(rows);
     let widest = words.iter().skip(first).take(rows).map(|suggestion| suggestion.word.chars().count()).max().unwrap_or(0);
     let column = (widest as u16 + 2).min(inner.width / 2);
     for (row, (index, suggestion)) in words.iter().enumerate().skip(first).take(rows).enumerate() {
         let line = Rect::new(inner.x - 2, inner.y + row as u16, inner.width + 4, 1);
-        let focused = selected == Some(index);
+        let focused = index == highlighted;
         if focused {
             fill(buffer, line, ROW_SELECTED);
             text(buffer, line.x, line.y, 1, "▌", GRASS_LIGHT, false);
@@ -1647,11 +1640,15 @@ mod tests {
         app.on_paste("ti");
         let screen = render(&mut app, 64, 20);
         assert!(screen.contains("(add|set)") && screen.contains("<targets>"), "{screen}");
+        // Nothing is filled in before Tab, which takes the highlighted suggestion
+        press(&mut app, &[KeyCode::Down]);
+        assert_eq!(app.console.input.value(), "ti");
+        assert!(render(&mut app, 64, 20).contains("▌ title"));
         press(&mut app, &[KeyCode::Tab]);
-        assert_eq!(app.console.input.value(), "time");
-        press(&mut app, &[KeyCode::Tab]);
-        assert_eq!(app.console.input.value(), "title");
-        press(&mut app, &[KeyCode::Tab, KeyCode::Char(' '), KeyCode::Char('s'), KeyCode::Tab]);
+        assert_eq!(app.console.input.value(), "title ");
+        press(&mut app, &[KeyCode::Esc, KeyCode::Char('t'), KeyCode::Tab]);
+        assert_eq!(app.console.input.value(), "time ");
+        press(&mut app, &[KeyCode::Down, KeyCode::Tab]);
         assert_eq!(app.console.input.value(), "time set ");
         assert_eq!(app.tab, Tab::Console);
         press(&mut app, &[KeyCode::Home, KeyCode::Char('/'), KeyCode::Enter]);
@@ -1675,24 +1672,26 @@ mod tests {
             app.on_paste(command);
             press(&mut app, &[Enter]);
         }
-        // With a slash, they go through the suggestions and around the end
+        // While there are suggestions, they move the highlight and around the end
         app.on_paste("/ti");
         assert!(render(&mut app, 64, 20).contains("▲ ▼ choose"));
-        check(&mut app, &[Down], "/time");
-        check(&mut app, &[Down], "/title");
-        check(&mut app, &[Down], "/time");
-        check(&mut app, &[Up], "/title");
-        // Without one, they go through the history and return to the unfinished text
-        check(&mut app, &[Esc, Char('t'), Char('i'), Down], "ti");
+        for (key, highlighted) in [(Down, "▌ title"), (Down, "▌ time"), (Up, "▌ title")] {
+            check(&mut app, &[key], "/ti");
+            assert!(render(&mut app, 64, 20).contains(highlighted));
+        }
+        check(&mut app, &[KeyCode::Tab], "/title ");
+        // Typing starts over at the first suggestion
+        check(&mut app, &[Esc, Char('t'), Down, Char('i'), KeyCode::Tab], "time ");
+        // Without text, they go through the history and back
+        check(&mut app, &[Esc, Up], "list");
         assert!(render(&mut app, 64, 20).contains("▲ ▼ history"));
-        check(&mut app, &[Up], "list");
         check(&mut app, &[Up], "/time");
         // An earlier command with a slash does not stop them
         check(&mut app, &[Down], "list");
-        check(&mut app, &[Down], "ti");
+        check(&mut app, &[Down], "");
         // Once edited, it is like any other text
         check(&mut app, &[Up, Up, Backspace, Backspace], "/ti");
-        check(&mut app, &[Up], "/title");
+        check(&mut app, &[Up, KeyCode::Tab], "/title ");
         // Without suggestions, the history is available
         check(&mut app, &[Esc, Char('/'), Char('x'), Up], "list");
         check(&mut app, &[Down], "/x");
