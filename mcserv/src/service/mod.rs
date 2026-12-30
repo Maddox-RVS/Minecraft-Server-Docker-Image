@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::addons;
 use crate::protocol::{Activity, Job, Phase, Request, Response, Review, Snapshot, Tone, Usage};
 use crate::provisioner::cfgmaker::{self, Config, JarType};
 use crate::provisioner::jarfinder::JarVersion;
@@ -129,10 +130,31 @@ struct State {
 enum Checked {
     /// A world with its unpacked files, and the path of the upload.
     World(import::Checked, PathBuf),
-    /// The path of an uploaded plugin or mod.
-    Addon(PathBuf),
-    /// The path of an uploaded resource pack.
-    ResourcePack(PathBuf),
+    /// Plugins or mods, and the path of the upload.
+    Addons(addons::Bundle, PathBuf),
+    /// A resource pack.
+    ResourcePack {
+        /// The zip file.
+        file: PathBuf,
+        /// The holding folder with the zip file, if it was made from a folder.
+        staging: Option<PathBuf>,
+        /// The path of the upload.
+        upload: PathBuf,
+    },
+}
+
+impl Checked {
+    /// Deletes the unpacked files.
+    fn clean_up(&self) {
+        let staging = match self {
+            Checked::World(world, _) => Some(&world.staging),
+            Checked::Addons(bundle, _) => bundle.staging.as_ref(),
+            Checked::ResourcePack { staging, .. } => staging.as_ref(),
+        };
+        if let Some(staging) = staging {
+            fs::remove_dir_all(staging).ok();
+        }
+    }
 }
 
 /// Runs the service until the container stops.

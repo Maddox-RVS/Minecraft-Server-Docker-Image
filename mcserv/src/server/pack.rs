@@ -16,6 +16,7 @@ use sha1::{Digest, Sha1};
 use zip::ZipArchive;
 
 use super::state_dir;
+use crate::worlds::archive;
 
 /// The port inside the container on which packs are offered.
 const PORT: u16 = 25566;
@@ -80,7 +81,44 @@ pub fn check_address(address: &str) -> Result<()> {
     Ok(())
 }
 
-/// Checks that an upload is a resource pack.
+/// Checks an uploaded resource pack, and packs it into a zip file if it is a folder.
+///
+/// Returns the zip file, and the holding folder it is in if it had to be made. `progress` receives
+/// the number of bytes packed and the total.
+///
+/// # Errors
+///
+/// Returns an error if the upload is not a resource pack or cannot be packed.
+pub fn open(upload: &Path, progress: impl FnMut(u64, u64)) -> Result<(PathBuf, Option<PathBuf>)> {
+    if !fs::symlink_metadata(upload).context("the upload is gone")?.is_dir() {
+        check(upload)?;
+        return Ok((upload.into(), None));
+    }
+    let is_pack = |folder: &PathBuf| folder.join("pack.mcmeta").is_file();
+    let inner = || {
+        let entries = fs::read_dir(upload).ok()?.flatten();
+        entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).find(is_pack)
+    };
+    let folder = Some(upload.to_path_buf()).filter(is_pack).or_else(inner);
+    let folder = folder.context("this isn't a resource pack, it has no pack.mcmeta file")?;
+    let staging = archive::new_staging("pack")?;
+    let file = staging.join("pack.zip");
+    // Players need the files at the top of the archive, without the folder and hidden files
+    let rename = |name: &str| {
+        let name = name.strip_prefix("pack/")?;
+        (!name.split('/').any(|part| part.starts_with('.'))).then(|| name.to_string())
+    };
+    let result = archive::ensure_space(&staging, archive::folder_size(&folder))
+        .and_then(|()| archive::pack(&[(folder, "pack".into())], &file, rename, progress))
+        .and_then(|()| check(&file));
+    if let Err(error) = result {
+        fs::remove_dir_all(&staging).ok();
+        return Err(error);
+    }
+    Ok((file, Some(staging)))
+}
+
+/// Checks that a file is a resource pack.
 ///
 /// # Errors
 ///
@@ -88,7 +126,7 @@ pub fn check_address(address: &str) -> Result<()> {
 pub fn check(upload: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(upload).context("the upload is gone")?;
     let is_zip = upload.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
-    ensure!(metadata.is_file() && is_zip, "a resource pack has to be a .zip file");
+    ensure!(metadata.is_file() && is_zip, "a resource pack has to be a .zip file or a folder");
     ensure!(metadata.len() <= MAX_SIZE, "the pack is bigger than 250 MB, which Minecraft doesn't download");
     let zip = ZipArchive::new(std::io::BufReader::new(File::open(upload)?)).context("the file is damaged or incomplete")?;
     if zip.index_for_name("pack.mcmeta").is_none() {
@@ -119,7 +157,7 @@ pub fn install(upload: &Path) -> Result<String> {
     check(upload)?;
     let dir = directory()?;
     fs::create_dir_all(&dir)?;
-    crate::worlds::archive::ensure_space(&dir, fs::metadata(upload)?.len())?;
+    archive::ensure_space(&dir, fs::metadata(upload)?.len())?;
     let part = dir.join("new.part");
     let copy = || -> std::io::Result<String> {
         let (mut from, mut to) = (File::open(upload)?, File::create(&part)?);

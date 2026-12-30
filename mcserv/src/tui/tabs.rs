@@ -281,13 +281,7 @@ pub fn act(app: &mut App, act: Act, step: isize) {
 
         Act::UploadAddon => app.popups.push(Popup::Upload(UploadPopup::new(UploadKind::Addon))),
         Act::Addon(file) => {
-            let Some(addon) = app.snapshot.addons.iter().find(|addon| addon.file == file).cloned() else { return };
-            app.popups.push(Popup::Confirm(Confirm::new(
-                "Delete",
-                format!("Delete {} ({file})? Its settings are kept.", addon.name),
-                "Delete",
-                Choice::Send(Command::DeleteAddon(file)),
-            )));
+            addon_menu(app, &file);
         }
 
         Act::Property(key) => change_property(app, &key, step),
@@ -447,6 +441,32 @@ fn world_menu(app: &mut App, name: &str) {
         entries.push(Entry::danger("Delete its backups", Choice::Open(Box::new(Popup::Confirm(delete)))));
     }
     app.popups.push(Popup::Menu(Menu { title: name.into(), lines, entries, selected: 0 }));
+}
+
+/// Opens the menu of a plugin or mod.
+fn addon_menu(app: &mut App, file: &str) {
+    let Some(addon) = app.snapshot.addons.iter().find(|addon| addon.file == file).cloned() else { return };
+    let mut lines = vec![format!("{file} ({})", size_text(addon.size))];
+    if !addon.enabled {
+        lines.push("It's disabled, so the server doesn't load it.".into());
+    }
+    let label = if addon.enabled { "Disable" } else { "Enable" };
+    let mut entries = vec![];
+    if app.snapshot.phase == Phase::Stopped {
+        let command = Command::SetAddonEnabled { file: file.into(), enabled: !addon.enabled };
+        entries.push(Entry::new(label, Choice::Send(command)));
+    } else {
+        lines.push(format!("Stop the server first to {} it.", label.to_lowercase()));
+        entries.push(Entry::disabled(label));
+    }
+    let delete = Confirm::new(
+        "Delete",
+        format!("Delete {} ({file})? Its settings are kept.", addon.name),
+        "Delete",
+        Choice::Send(Command::DeleteAddon(file.into())),
+    );
+    entries.push(Entry::danger("Delete", Choice::Open(Box::new(Popup::Confirm(delete)))));
+    app.popups.push(Popup::Menu(Menu { title: addon.name, lines, entries, selected: 0 }));
 }
 
 /// Opens the menu of a backup.
