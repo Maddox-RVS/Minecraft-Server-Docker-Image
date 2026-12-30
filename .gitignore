@@ -1,2 +1,7 @@
 # Rust build output
 target/
+
+# Your server's data and settings
+/mcserver/
+/backups/
+/.env
