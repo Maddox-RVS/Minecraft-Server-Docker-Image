@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
 
-use super::commands::{FIRST_PROPERTIES, HIDDEN_PROPERTIES};
+use super::commands::{FIRST_PROPERTIES, is_hidden};
 use super::jobs::{Needs, container_memory, java_memory, mark_played, pack_port, was_played};
 use super::{Service, State};
 use super::restarts::{next_restart, restart_if_due};
@@ -247,7 +247,7 @@ fn watch_server(service: &Arc<Service>) {
         }
     }
     // Blocks a new start until this end is handled
-    let Ok(_job) = service.claim("Checking why the server stopped", Needs::Main) else { return };
+    let Ok(job) = service.claim("Checking why the server stopped", Needs::Main) else { return };
     session::wait_for_exit();
     thread::sleep(Duration::from_millis(500)); // time to read its last lines
     let (run_start, hung) = {
@@ -257,11 +257,28 @@ fn watch_server(service: &Arc<Service>) {
     let log = service.log().since(run_start);
     service.server_ended();
     if !hung && !crashed(session::exit_code(), &log) {
+        if asked_to_restart(&log) {
+            drop(job);
+            service.say(Tone::Info, "Restarting the server, because of a command");
+            service.begin_start(false, true).ok();
+            return;
+        }
         service.set_wanted(false).ok();
         service.say(Tone::Info, "The server was stopped with a command");
         return;
     }
     service.record_crash(&service.stop_reason());
+}
+
+/// Returns whether a server ended because someone used Paper's `restart` command.
+///
+/// Paper leaves the start to a script, and only stops if there is none.
+fn asked_to_restart(log: &[String]) -> bool {
+    log.iter().filter_map(|line| line.split_once("INFO]: ")).any(|(_, message)| {
+        // Newer versions add where the message comes from. Chat messages start with a name instead.
+        let message = message.trim_start_matches("[STDOUT] ").trim_start_matches("[org.spigotmc.RestartCommand] ");
+        message.starts_with("Startup script '") && message.ends_with("does not exist! Stopping server.")
+    })
 }
 
 /// Returns whether a server that ended has crashed, judging by its exit code and last output.
@@ -398,7 +415,7 @@ pub fn refresh(service: &Service) {
         }
     }
     let shown = |list: &[(String, String)]| -> Vec<(String, String)> {
-        list.iter().filter(|(key, _)| !HIDDEN_PROPERTIES.contains(&key.as_str())).cloned().collect()
+        list.iter().filter(|(key, _)| !is_hidden(key)).cloned().collect()
     };
     let mut settings = shown(&merged);
     // Until the server has written its own list, the file only has the options set by mcserv
@@ -470,6 +487,16 @@ pub fn refresh(service: &Service) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_command_is_recognized() {
+        let asked = |line: &str| asked_to_restart(&[line.into(), "[20:26:04] [Server thread/INFO]: Stopping server".into()]);
+        let message = "Startup script './start.sh' does not exist! Stopping server.";
+        assert!(asked(&format!("[20:26:04] [Server thread/INFO]: [STDOUT] [org.spigotmc.RestartCommand] {message}")));
+        assert!(asked(&format!("[20:26:04] [Server thread/INFO]: {message}")));
+        assert!(!asked(&format!("[20:26:04] [Async Chat Thread - #0/INFO]: <Steve> {message}")));
+        assert!(!asked("> stop"));
+    }
 
     #[test]
     fn learns_from_the_log() {
