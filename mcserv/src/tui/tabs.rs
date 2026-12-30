@@ -12,6 +12,7 @@ use crate::modrinth::split_link;
 use crate::protocol::{Command, Phase, Tone, UploadKind};
 use crate::provisioner::cfgmaker::JarType;
 use crate::schedule::ClockTime;
+use crate::server::icon;
 use crate::server::pack::Link;
 use crate::server::players::List;
 use crate::server::properties;
@@ -117,6 +118,8 @@ pub enum Act {
     Addon(String),
     /// The times of day for restarts.
     RestartTimes,
+    /// The server's icon.
+    Icon,
     /// The option with this name in `server.properties`.
     Property(String),
     /// The line that shows or hides the advanced settings.
@@ -223,7 +226,7 @@ pub fn items(app: &App) -> Vec<Act> {
         Tab::Settings => {
             let (common, advanced) = settings(app);
             let property = |(key, _): &(String, String)| Act::Property(key.clone());
-            let mut items: Vec<Act> = std::iter::once(Act::RestartTimes).chain(common.into_iter().map(property)).collect();
+            let mut items: Vec<Act> = [Act::RestartTimes, Act::Icon].into_iter().chain(common.into_iter().map(property)).collect();
             if !advanced.is_empty() {
                 items.push(Act::Advanced);
             }
@@ -305,6 +308,7 @@ pub fn act(app: &mut App, act: Act, step: isize) {
         Act::BackUp => app.send(Command::BackUp),
         Act::BackupTimes => times_menu(app, Daily::Backup),
         Act::RestartTimes => times_menu(app, Daily::Restart),
+        Act::Icon => icon_menu(app),
         Act::BackupKeep => change_keep(app, step),
         Act::Backup(file) => backup_menu(app, &file),
 
@@ -585,6 +589,29 @@ fn change_keep(app: &mut App, step: isize) {
     *keep = keep.saturating_add_signed(step).clamp(1, 100);
     let command = Command::SetBackupKeep(*keep);
     app.send(command);
+}
+
+/// Returns whether the selected version shows server icons.
+pub fn has_icons(app: &App) -> bool {
+    app.snapshot.released.is_empty() || app.snapshot.released.as_str() >= icon::FIRST_RELEASE
+}
+
+/// Opens the menu of the server's icon.
+fn icon_menu(app: &mut App) {
+    if !has_icons(app) {
+        return app.show(Tone::Bad, "Server icons need Minecraft 1.7 or newer".into());
+    }
+    let upload = Popup::Upload(UploadPopup::new(UploadKind::Icon));
+    let enter = Input::popup("Server icon", "The link to a picture on the internet", "", InputKind::IconLink);
+    let mut entries = vec![
+        Entry::new("Upload a picture", Choice::Open(Box::new(upload))),
+        Entry::new("Use a link", Choice::Open(Box::new(enter))),
+    ];
+    if app.snapshot.has_icon {
+        entries.push(Entry::danger("Remove the icon", Choice::Send(Command::RemoveIcon)));
+    }
+    let lines = vec!["The picture next to your server in the multiplayer list. Any size works.".into()];
+    app.popups.push(Popup::Menu(Menu { title: "Server icon".into(), lines, entries, selected: 0 }));
 }
 
 /// Opens the menu of the resource pack.

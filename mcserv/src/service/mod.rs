@@ -29,6 +29,7 @@ use crate::protocol::{Activity, Job, Phase, Request, Response, Review, Snapshot,
 use crate::provisioner::cfgmaker::{self, Config, JarType};
 use crate::provisioner::jarfinder::JarVersion;
 use crate::provisioner::{self, Version};
+use crate::server::icon::Icon;
 use crate::server::log::{LogBuffer, LogFollower};
 use crate::server::{backups_dir, pack, server_dir, session, socket_path, staging_dir, state_dir, worlds_dir, write_file};
 use crate::worlds::{archive, backups, import, packs};
@@ -147,6 +148,8 @@ enum Checked {
         /// The path of the upload.
         upload: PathBuf,
     },
+    /// An icon, and the path of the upload.
+    Icon(Icon, PathBuf),
     /// A data pack.
     DataPack {
         /// The zip file.
@@ -166,6 +169,7 @@ impl Checked {
         let staging = match self {
             Checked::World(world, _) => Some(&world.staging),
             Checked::Addons(bundle, _) => bundle.staging.as_ref(),
+            Checked::Icon(..) => None,
             Checked::ResourcePack { staging, .. } | Checked::DataPack { staging, .. } => staging.as_ref(),
         };
         if let Some(staging) = staging {

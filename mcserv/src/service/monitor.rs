@@ -16,6 +16,7 @@ use crate::protocol::{Phase, Tone};
 use crate::provisioner::cfgmaker::JarType;
 use crate::provisioner::jarinstaller;
 use crate::schedule::{self, ClockTime};
+use crate::server::icon;
 use crate::server::log::{self, LogFollower};
 use crate::server::{backups_dir, ping, players, properties, server_dir, session, state_dir, worlds_dir};
 use crate::stats::Sampler;
@@ -453,6 +454,7 @@ pub fn refresh(service: &Service) {
     snapshot.backups = backups;
     snapshot.next_backup = next_backup;
     snapshot.next_restart = next_restart;
+    snapshot.has_icon = icon::exists();
     snapshot.clock = schedule::clock();
     snapshot.addons = addons;
     snapshot.addon_count = addon_count;

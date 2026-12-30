@@ -22,6 +22,7 @@ use crate::protocol::{Job, Phase, Review, Tone, UploadKind};
 use crate::provisioner::cfgmaker::{self, Config, JarType, ServerConfig};
 use crate::provisioner::jarinstaller::{self, InstalledJar};
 use crate::provisioner::{find_download, paper};
+use crate::server::icon::{self, Icon};
 use crate::server::log::{self, LogFollower};
 use crate::server::pack::{self, Link, PackKind};
 use crate::server::{copy_file, java, log4shell, properties, server_dir, session, state_dir, transfer_dir, write_file};
@@ -877,6 +878,17 @@ impl Service {
                     let label = name.trim_end_matches(".zip").to_string();
                     (label, vec![], Checked::DataPack { file, name, staging, upload: path })
                 }),
+                UploadKind::Icon => Icon::open(&path).map(|icon| {
+                    let (width, height) = icon.original;
+                    let mut notes = vec!["It appears next to your server in the multiplayer list.".to_string()];
+                    if icon.original != (64, 64) {
+                        notes.push(format!("It's resized from {width}x{height} to 64x64, which Minecraft needs."));
+                    }
+                    if width != height {
+                        notes.push("It isn't square, so it gets transparent edges.".into());
+                    }
+                    (name.clone(), notes, Checked::Icon(icon, path))
+                }),
                 UploadKind::ResourcePack => pack::open(&path, PackKind::Resource, |done, total| job.progress(done, total)).map(|(file, staging)| {
                     let properties = service.state().snapshot.properties.clone();
                     let link = properties::get(&properties, "resource-pack").and_then(Link::parse);
@@ -973,6 +985,7 @@ impl Service {
                 let end = if restart { RESTART_HINT } else { "" };
                 Ok((format!("Added {} to \"{name}\"{end}", packs::label(pack)), upload))
             })(),
+            Checked::Icon(icon, upload) => self.use_icon(icon).map(|()| ("Changed the server icon".into(), upload)),
             Checked::ResourcePack { file, upload, .. } => pack::check_address(name)
                 .and_then(|()| pack::install(file))
                 .and_then(|checksum| self.use_pack(name, &checksum))
@@ -1112,6 +1125,19 @@ impl Service {
             all if world.is_some() => format!("Installed {} data packs{end}", all.len()),
             all => format!("Installed {}", addon_count(all.len(), jar_type)),
         })
+    }
+
+    /// Sets the server's icon.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the version has no icons or the file cannot be written.
+    pub fn use_icon(&self, icon: &Icon) -> Result<()> {
+        let released = self.state().snapshot.released.clone();
+        ensure!(released.is_empty() || released.as_str() >= icon::FIRST_RELEASE, "server icons need Minecraft 1.7 or newer");
+        icon.install()?;
+        self.note_change();
+        Ok(())
     }
 
     /// Lets players download the pack with this checksum from an address.

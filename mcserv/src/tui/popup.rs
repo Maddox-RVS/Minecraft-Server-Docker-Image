@@ -17,6 +17,7 @@ use super::widgets::*;
 use crate::protocol::{Command, Phase, Review, Tone, UploadKind};
 use crate::provisioner::Version;
 use crate::provisioner::cfgmaker::JarType;
+use crate::server::icon;
 use crate::server::pack;
 use crate::server::players::List;
 use crate::worlds::archive::size_text;
@@ -530,6 +531,8 @@ pub enum InputKind {
     Property(String),
     /// The address from which players download the uploaded resource pack.
     PackAddress,
+    /// The link to a picture for the server's icon.
+    IconLink,
 }
 
 /// A popup with a text field.
@@ -619,6 +622,10 @@ impl Input {
                 Command::SetBackupKeep(keep)
             }
             InputKind::Property(key) => Command::SetProperty { key: key.clone(), value: self.field.value().into() },
+            InputKind::IconLink => {
+                icon::check_link(value).map_err(|error| capitalized(&error.to_string()))?;
+                Command::UseIcon(value.into())
+            }
             InputKind::PackAddress => {
                 pack::check_address(value).map_err(|error| capitalized(&error.to_string()))?;
                 Command::SetPackAddress(value.into())
@@ -1130,7 +1137,7 @@ impl UploadPopup {
         let valid = match self.kind {
             UploadKind::World => worlds::check_name(&text),
             UploadKind::ResourcePack => pack::check_address(&text),
-            UploadKind::Addon | UploadKind::DataPack => Ok(()),
+            UploadKind::Addon | UploadKind::DataPack | UploadKind::Icon => Ok(()),
         };
         if let Err(error) = valid {
             self.error = Some(capitalized(&error.to_string()));
@@ -1210,6 +1217,7 @@ impl UploadPopup {
             UploadKind::Addon => "Upload plugins",
             UploadKind::ResourcePack => "Upload a resource pack",
             UploadKind::DataPack => "Upload a data pack",
+            UploadKind::Icon => "Upload a server icon",
         };
         match &self.review {
             None => self.draw_waiting(app, buffer, area, title),
@@ -1223,6 +1231,7 @@ impl UploadPopup {
         let what = match self.kind {
             UploadKind::World => "Put a .zip or world folder in the upload folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
             UploadKind::ResourcePack | UploadKind::DataPack => "Put the pack in the upload folder, as a .zip or a folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
+            UploadKind::Icon => "Put a picture of any size in the upload folder, as PNG, JPG, WebP, GIF or BMP. Connect with a file manager or SFTP app, using the same key as for SSH:",
             UploadKind::Addon => "Put .jar files, or a folder or .zip of them, in the upload folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
         };
         let inner = window(buffer, area, 62, 18, title);
