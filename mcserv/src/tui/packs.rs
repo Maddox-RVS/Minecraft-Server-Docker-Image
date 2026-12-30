@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 use super::app::App;
 use super::browser::Browser;
 use super::popup::{Choice, Confirm, Entry, Menu, Popup, Step, Targets, UploadPopup, printable, row, window};
+use super::tabs::{self, Act};
 use super::theme::*;
 use super::widgets::*;
 use crate::protocol::{Command, Phase, UploadKind};
@@ -21,11 +22,15 @@ pub struct PacksPopup {
     pub world: String,
     /// The position of the selected item.
     selected: usize,
+    /// Whether the list starts with the restart.
+    has_restart: bool,
 }
 
 /// Something that can be selected in the popup.
 #[derive(Clone)]
 enum Item {
+    /// The restart that applies the changes.
+    Restart,
     /// The search on Modrinth.
     Find,
     /// The list of uploads.
@@ -44,7 +49,7 @@ pub fn supported(app: &App) -> bool {
 impl PacksPopup {
     /// Creates the popup for a world.
     pub fn new(world: &str) -> Self {
-        Self { world: world.into(), selected: 0 }
+        Self { world: world.into(), selected: 0, has_restart: false }
     }
 
     /// Returns the world. A world that was just created is missing until the next snapshot.
@@ -57,23 +62,46 @@ impl PacksPopup {
         app.snapshot.phase != Phase::Stopped && self.world(app).is_some_and(|world| world.active)
     }
 
+    /// Returns whether the server has to restart to apply all changes.
+    pub fn needs_restart(&self, app: &App) -> bool {
+        app.snapshot.restart_needed && self.in_use(app)
+    }
+
+    /// Keeps the same item selected when the restart appears in the list or disappears.
+    pub fn on_tick(&mut self, app: &App) {
+        let needed = self.needs_restart(app);
+        match (self.has_restart, needed) {
+            (false, true) => self.selected += 1,
+            (true, false) => self.selected = self.selected.saturating_sub(1),
+            _ => {}
+        }
+        self.has_restart = needed;
+    }
+
     /// Returns everything that can be selected, from top to bottom.
     fn items(&self, app: &App) -> Vec<Item> {
         let update = (!app.updates(Some(&self.world)).is_empty()).then_some(Item::Update);
         let packs = self.world(app).into_iter().flat_map(|world| world.packs.iter().cloned().map(Item::Pack));
-        [Item::Find, Item::Upload].into_iter().chain(update).chain(packs).collect()
+        let restart = self.needs_restart(app).then_some(Item::Restart);
+        restart.into_iter().chain([Item::Find, Item::Upload]).chain(update).chain(packs).collect()
     }
 
     /// Handles a key press.
     pub fn on_key(&mut self, app: &mut App, key: KeyCode) -> Step {
+        self.on_tick(app);
         let items = self.items(app);
         self.selected = self.selected.min(items.len() - 1);
         match key {
+            KeyCode::Char('r' | 'R') if self.has_restart => tabs::act(app, Act::Restart, 0),
             KeyCode::Esc | KeyCode::Char('q') => return Step::Close,
             KeyCode::Up | KeyCode::BackTab => self.selected = (self.selected + items.len() - 1) % items.len(),
             KeyCode::Down | KeyCode::Tab => self.selected = (self.selected + 1) % items.len(),
             KeyCode::Enter | KeyCode::Char(' ') => {
                 let popup = match &items[self.selected] {
+                    Item::Restart => {
+                        tabs::act(app, Act::Restart, 0);
+                        return Step::Stay;
+                    }
                     Item::Find => Popup::Browse(Browser::new(Some(self.world.clone()))),
                     Item::Upload => Popup::Upload(UploadPopup::for_world(UploadKind::DataPack, &self.world)),
                     Item::Update => Popup::Browse(Browser::for_updates(Some(self.world.clone()), app.updates(Some(&self.world)))),
@@ -114,6 +142,7 @@ impl PacksPopup {
         let items = self.items(app);
         let selected = self.selected.min(items.len() - 1);
         let note = match self.world(app).map(|world| world.state) {
+            _ if self.needs_restart(app) => "Restart the server to apply every change. New terrain only affects places nobody has visited yet.",
             _ if self.in_use(app) => "Changes reload the running server right away. Packs with new terrain also need a restart, and only affect places nobody has visited yet.",
             Some(WorldState::Ready) => "Packs that change the terrain only affect places nobody has visited yet.",
             _ => "The world is generated with these packs when you start the server with it.",
@@ -138,6 +167,7 @@ impl PacksPopup {
             let focused = index == selected;
             row(buffer, line, focused);
             let (label, hint, color) = match item {
+                Item::Restart => ("↻ Restart now to apply".into(), "R".into(), NOTICE),
                 Item::Find => ("+ Find on Modrinth".into(), String::new(), GRASS_LIGHT),
                 Item::Upload => ("+ Upload".into(), String::new(), GRASS_LIGHT),
                 Item::Update => (format!("↑ Update {}", app.updates(Some(&self.world)).len()), String::new(), GOLD),
