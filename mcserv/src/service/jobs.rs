@@ -847,11 +847,11 @@ impl Service {
         }
         self.spawn("Checking the upload", Needs::Side, move |service, job| {
             let result = match kind {
-                UploadKind::Addon => addons::check(&path, jar_type).map(|(addon, replaced)| {
-                    let notes = replaced.iter().map(|file| format!("Replaces {file}")).collect();
-                    (format!("{} {}", addon.name, addon.version).trim().to_string(), notes, Checked::Addon(path))
+                UploadKind::Addon => addons::open(&path, jar_type, |done, total| job.progress(done, total)).map(|bundle| {
+                    let (name, notes) = describe_bundle(&bundle, &path, jar_type);
+                    (name, notes, Checked::Addons(bundle, path))
                 }),
-                UploadKind::ResourcePack => pack::check(&path).map(|()| {
+                UploadKind::ResourcePack => pack::open(&path, |done, total| job.progress(done, total)).map(|(file, staging)| {
                     let properties = service.state().snapshot.properties.clone();
                     let link = properties::get(&properties, "resource-pack").and_then(Link::parse);
                     let port = pack_port();
@@ -859,7 +859,7 @@ impl Service {
                         format!("Players download the pack from this machine, on port {port}. They need to reach that port, just like the one for Minecraft."),
                         "Use the address that players join with. With localhost, it only works on this machine.".into(),
                     ];
-                    (link.map(|link| link.address).unwrap_or_default(), notes, Checked::ResourcePack(path))
+                    (link.map(|link| link.address).unwrap_or_default(), notes, Checked::ResourcePack { file, staging, upload: path })
                 }),
                 UploadKind::World => import::check(&path, |done, total| job.progress(done, total))
                     .map(|checked| service.review_world(checked, path)),
@@ -919,17 +919,25 @@ impl Service {
                 worlds::check_name(name)?;
                 ensure!(worlds::is_free(name)?, "there already is a world named \"{name}\", or backups of one");
                 worlds::install(&world.layout, name)?;
-                fs::remove_dir_all(&world.staging).ok();
                 mark_played(name);
                 self.use_only_world()?;
                 Ok((format!("Imported \"{name}\""), upload))
             })(),
-            Checked::Addon(upload) => self.jar_type().and_then(|jar_type| addons::install(upload, jar_type)).map(|addon| {
-                self.note_change();
-                (format!("Installed {}", addon.name), upload)
-            }),
-            Checked::ResourcePack(upload) => pack::check_address(name)
-                .and_then(|()| pack::install(upload))
+            Checked::Addons(bundle, upload) => (|| {
+                let jar_type = self.jar_type()?;
+                for (index, found) in bundle.found.iter().enumerate() {
+                    let error = || format!("{} couldn't be installed, after {index} others were", found.addon.name);
+                    addons::install(&found.path, jar_type, bundle.staging.is_some()).with_context(error)?;
+                    self.note_change();
+                }
+                let what = match &bundle.found[..] {
+                    [only] => only.addon.name.clone(),
+                    all => addon_count(all.len(), jar_type),
+                };
+                Ok((format!("Installed {what}"), upload))
+            })(),
+            Checked::ResourcePack { file, upload, .. } => pack::check_address(name)
+                .and_then(|()| pack::install(file))
                 .and_then(|checksum| self.use_pack(name, &checksum))
                 .map(|()| ("Installed the resource pack".into(), upload)),
         };
@@ -937,6 +945,7 @@ impl Service {
             Ok((message, upload)) => {
                 // The upload is the only copy until the import is in place
                 super::transfer::remove(upload).ok();
+                checked.clean_up();
                 self.state().review = None;
                 drop(job);
                 self.say(Tone::Good, message);
@@ -979,8 +988,8 @@ impl Service {
             let mut state = self.state();
             (state.checked.take(), state.review.take())
         };
-        if let Some(Checked::World(world, _)) = checked {
-            fs::remove_dir_all(world.staging).ok();
+        if let Some(checked) = checked {
+            checked.clean_up();
         }
     }
 
@@ -1207,6 +1216,28 @@ fn percent(line: &str) -> Option<f64> {
     let before = &line[..line.find('%')?];
     let digits = before.rsplit(|character: char| !character.is_ascii_digit()).next()?;
     digits.parse().ok().filter(|percent| *percent <= 100.0)
+}
+
+/// Returns the title and the remarks for the review of uploaded plugins or mods.
+fn describe_bundle(bundle: &addons::Bundle, upload: &Path, jar_type: JarType) -> (String, Vec<String>) {
+    let label = |found: &addons::Found| format!("{} {}", found.addon.name, found.addon.version).trim().to_string();
+    if let [only] = &bundle.found[..]
+        && only.path == upload
+    {
+        return (label(only), only.replaced.iter().map(|file| format!("Replaces {file}")).collect());
+    }
+    let skipped = bundle.skipped.iter().map(|(file, reason)| format!("Skips {file}: {reason}"));
+    let found = bundle.found.iter().map(|found| match &found.replaced[..] {
+        [] => label(found),
+        replaced => format!("{}, replaces {}", label(found), replaced.join(" and ")),
+    });
+    (addon_count(bundle.found.len(), jar_type), skipped.chain(found).collect())
+}
+
+/// Returns a number of plugins or mods in words.
+fn addon_count(count: usize, jar_type: JarType) -> String {
+    let what = if jar_type == JarType::Fabric { "mod" } else { "plugin" };
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]

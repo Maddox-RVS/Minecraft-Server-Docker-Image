@@ -177,6 +177,13 @@ pub enum Command {
     DeleteUpload(String),
     /// Deletes an installed plugin or mod by its file name.
     DeleteAddon(String),
+    /// Enables or disables a plugin or mod while the server is off.
+    SetAddonEnabled {
+        /// The name of the jar file.
+        file: String,
+        /// Whether the server loads it.
+        enabled: bool,
+    },
     /// Changes an option in `server.properties`.
     SetProperty {
         /// The name of the option.
@@ -264,8 +271,8 @@ pub struct Review {
     pub kind: UploadKind,
     /// The name of the upload.
     pub upload: String,
-    /// The suggested name for a world, the name and version of an add-on, or the suggested address
-    /// for a resource pack.
+    /// The suggested name for a world, the name and version of an add-on or the number of
+    /// them, or the suggested address for a resource pack.
     pub name: String,
     /// Remarks to show before the import.
     pub notes: Vec<String>,

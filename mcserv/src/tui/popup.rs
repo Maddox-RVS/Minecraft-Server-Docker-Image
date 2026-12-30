@@ -1,5 +1,7 @@
 //! The windows that open on top of a tab.
 
+use std::cell::Cell;
+
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -149,6 +151,7 @@ impl Popup {
         match self {
             Popup::Menu(_) | Popup::Versions(_) => self.on_key(app, key),
             Popup::Time(picker) => picker.on_scroll(app, key),
+            Popup::Upload(upload) if upload.scrolls() => upload.on_key(app, key),
             _ => Step::Stay,
         }
     }
@@ -238,6 +241,7 @@ impl Popup {
             Popup::Upload(upload) => match &upload.review {
                 None => &[("▲ ▼", "move"), ("Enter", "import"), ("Del", "delete"), ("Esc", "close")],
                 Some(review) if review.error.is_some() => &[("Enter", "close"), ("Esc", "close")],
+                Some(_) if upload.scrolls() => &[("▲ ▼", "scroll"), ("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "cancel")],
                 Some(_) if upload.focus == Focus::Field => &[("◀ ▶", "cursor"), ("Tab", "buttons"), ("Enter", "import"), ("Esc", "cancel")],
                 Some(_) => BUTTON_KEYS,
             },
@@ -914,6 +918,10 @@ pub struct UploadPopup {
     field: TextField,
     /// The focused part of the outcome.
     focus: Focus,
+    /// The first visible line of the remarks.
+    scroll: usize,
+    /// The highest value for `scroll`, which depends on the size of the screen.
+    last_scroll: Cell<usize>,
     /// Why the import failed.
     error: Option<String>,
     /// Whether the import was sent and there is no answer yet.
@@ -936,6 +944,8 @@ impl UploadPopup {
             review: None,
             field: TextField::default(),
             focus: Focus::Field,
+            scroll: 0,
+            last_scroll: Cell::new(0),
             error: None,
             importing: false,
             leaving: false,
@@ -970,6 +980,11 @@ impl UploadPopup {
     /// Returns whether a text has to be entered for the import.
     fn has_field(&self) -> bool {
         self.kind != UploadKind::Addon
+    }
+
+    /// Returns whether the up and down keys scroll the remarks, as there are more than fit.
+    fn scrolls(&self) -> bool {
+        !self.has_field() && self.review.is_some() && !self.leaving && self.last_scroll.get() > 0
     }
 
     /// Returns to the list of uploads.
@@ -1027,6 +1042,8 @@ impl UploadPopup {
             }
             KeyCode::Enter => self.import(app),
             KeyCode::Char(' ') if self.focus == Focus::Yes => self.import(app),
+            KeyCode::Up if self.scrolls() => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down if self.scrolls() => self.scroll = (self.scroll + 1).min(self.last_scroll.get()),
             KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = self.focus.moved(key, self.has_field());
             }
@@ -1122,8 +1139,8 @@ impl UploadPopup {
     fn draw(&self, app: &App, buffer: &mut Buffer, area: Rect) -> Targets {
         let title = match self.kind {
             UploadKind::World => "Upload a world",
-            UploadKind::Addon if app.snapshot.config.as_ref().is_some_and(|config| config.server.jar_type == JarType::Fabric) => "Upload a mod",
-            UploadKind::Addon => "Upload a plugin",
+            UploadKind::Addon if app.snapshot.config.as_ref().is_some_and(|config| config.server.jar_type == JarType::Fabric) => "Upload mods",
+            UploadKind::Addon => "Upload plugins",
             UploadKind::ResourcePack => "Upload a resource pack",
         };
         match &self.review {
@@ -1137,8 +1154,8 @@ impl UploadPopup {
         const ROWS: usize = 5;
         let what = match self.kind {
             UploadKind::World => "Put a .zip or world folder in the upload folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
-            UploadKind::ResourcePack => "Put the .zip file of the pack in the upload folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
-            UploadKind::Addon => "Put the .jar file in the upload folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
+            UploadKind::ResourcePack => "Put the pack in the upload folder, as a .zip or a folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
+            UploadKind::Addon => "Put .jar files, or a folder or .zip of them, in the upload folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
         };
         let inner = window(buffer, area, 62, 18, title);
         let y = paragraph(buffer, inner, inner.y + 1, what, MUTED);
@@ -1191,9 +1208,13 @@ impl UploadPopup {
             text_centered(buffer, inner, inner.y + 1, "Keep the file in the upload folder?", TEXT, false);
             return buttons(buffer, inner, "Keep", "Delete", RED_SURFACE, Some(self.delete_focused));
         }
-        let notes: Vec<String> = review.notes.iter().flat_map(|note| wrap(&format!("• {note}"), 52)).collect();
+        let notes: Vec<String> = review.notes.iter().flat_map(|note| wrap(&format!("• {}", printable(note)), 52)).collect();
         let error = self.error.as_deref().map(|error| wrap(error, 52)).unwrap_or_default();
-        let inner = window(buffer, area, 58, (notes.len() + error.len()) as u16 + 9, title);
+        let room = usize::from(area.height).saturating_sub(error.len() + 9).max(1);
+        let shown = notes.len().min(room);
+        self.last_scroll.set(notes.len() - shown);
+        let first = self.scroll.min(notes.len() - shown);
+        let inner = window(buffer, area, 58, (shown + error.len()) as u16 + 9, title);
         let mut targets = vec![];
         if self.has_field() {
             let label = if self.kind == UploadKind::World { "Name" } else { "Address" };
@@ -1204,11 +1225,12 @@ impl UploadPopup {
         } else {
             text(buffer, inner.x, inner.y + 1, inner.width, &printable(&review.name), DIAMOND, true);
         }
-        for (index, note) in notes.iter().enumerate() {
+        scrollbar(buffer, Rect::new(inner.x, inner.y + 3, inner.width + 2, shown as u16), first, notes.len());
+        for (index, note) in notes.iter().skip(first).take(shown).enumerate() {
             text(buffer, inner.x, inner.y + 3 + index as u16, inner.width, note, MUTED, false);
         }
         for (index, line) in error.iter().enumerate() {
-            text(buffer, inner.x, inner.y + 3 + (notes.len() + index) as u16, inner.width, line, BAD, false);
+            text(buffer, inner.x, inner.y + 3 + (shown + index) as u16, inner.width, line, BAD, false);
         }
         let label = if self.importing { format!("{} Importing", spinner(app.tick)) } else { "Import".into() };
         targets.extend(buttons(buffer, inner, "Cancel", &label, GREEN_SURFACE, self.focus.button()));

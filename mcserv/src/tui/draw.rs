@@ -746,7 +746,7 @@ fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
         return;
     };
     let [top, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).spacing(gap).areas(area);
-    let (title, button) = if jar_type == JarType::Fabric { ("Mods", "Upload Mod") } else { ("Plugins", "Upload Plugin") };
+    let (title, button) = if jar_type == JarType::Fabric { ("Mods", "Upload Mods") } else { ("Plugins", "Upload Plugins") };
     item_button(app, buffer, top, button, GREEN_SURFACE, Act::UploadAddon);
     let inner = panel(buffer, list, title);
     if app.snapshot.restart_needed {
@@ -759,10 +759,11 @@ fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     draw_list(app, buffer, row_area(inner), &lines, |app, buffer, line, act, focused| {
         let Act::Addon(file) = act else { return };
         let Some(addon) = app.snapshot.addons.iter().find(|addon| addon.file == *file) else { return };
-        let end = text(buffer, line.x + 2, line.y, 30, &printable(&addon.name), if focused { TEXT } else { MUTED }, focused);
+        let color = if focused { TEXT } else if addon.enabled { MUTED } else { FAINT };
+        let end = text(buffer, line.x + 2, line.y, 30, &printable(&addon.name), color, focused);
         text(buffer, end + 1, line.y, 16, &printable(&addon.version), DIAMOND, false);
-        let hint = if focused { "Enter to delete".into() } else { size_text(addon.size) };
-        text_right(buffer, line.right() - 2, line.y, &hint, FAINT, false);
+        let (hint, color) = if addon.enabled { (size_text(addon.size), FAINT) } else { ("disabled".into(), NOTICE) };
+        text_right(buffer, line.right() - 2, line.y, &hint, color, false);
     });
 }
 
@@ -1256,6 +1257,48 @@ mod tests {
         assert!(render(&mut app, 80, 24).contains("▶ Cancel ◀"));
         press(&mut app, &[KeyCode::Enter]);
         assert!(app.popups.is_empty() && app.last_sent.is_none());
+    }
+
+    #[test]
+    fn addons_are_disabled_while_the_server_is_off() {
+        let mut app = app();
+        app.tab = Tab::Addons;
+        app.snapshot.addons = vec![crate::addons::Addon {
+            file: "vault.jar.disabled".into(), name: "Vault".into(), version: "1.7".into(), size: 5, enabled: false,
+        }];
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("Vault 1.7") && screen.contains("disabled"), "{screen}");
+        tabs::act(&mut app, Act::Addon("vault.jar.disabled".into()), 0);
+        assert!(render(&mut app, 80, 24).contains("Stop the server first"));
+        app.popups.clear();
+        app.snapshot.phase = Phase::Stopped;
+        tabs::act(&mut app, Act::Addon("vault.jar.disabled".into()), 0);
+        press(&mut app, &[KeyCode::Enter]);
+        let command = Command::SetAddonEnabled { file: "vault.jar.disabled".into(), enabled: true };
+        assert_eq!(app.last_sent, Some(command));
+    }
+
+    #[test]
+    fn long_reviews_scroll() {
+        let mut app = app();
+        app.tab = Tab::Addons;
+        tabs::act(&mut app, Act::UploadAddon, 0);
+        press(&mut app, &[KeyCode::Enter]);
+        let name = app.snapshot.uploads[0].name.clone();
+        app.on_message(Message::Done(Command::CheckUpload { kind: UploadKind::Addon, name: name.clone() }, Ok(())));
+        let notes = (1..=60).map(|number| format!("Plugin number {number}.")).collect();
+        let mut next = snapshot();
+        next.review = Some(Review { kind: UploadKind::Addon, upload: name, name: "60 plugins".into(), notes, error: None });
+        app.on_message(Message::Snapshot(Box::new(next)));
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("60 plugins") && screen.contains("number 1.") && screen.contains("▲ ▼ scroll"), "{screen}");
+        press(&mut app, &[KeyCode::Down; 100]);
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("number 60.") && screen.contains("▶ Import ◀"), "{screen}");
+        press(&mut app, &[KeyCode::Up]);
+        assert!(!render(&mut app, 64, 20).contains("number 60."));
+        press(&mut app, &[KeyCode::Enter]);
+        assert_eq!(app.last_sent, Some(Command::Import("60 plugins".into())));
     }
 
     #[test]

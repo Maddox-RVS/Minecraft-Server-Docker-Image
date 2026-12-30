@@ -132,6 +132,11 @@ impl Service {
                 self.drop_checked();
                 super::transfer::remove(&self.upload_path(&name)?)
             }
+            Command::SetAddonEnabled { file, enabled } => {
+                let _job = self.claim("Changing an add-on", Needs::Both)?;
+                ensure!(!session::is_running(), "stop the server first");
+                addons::set_enabled(self.jar_type()?, &file, enabled)
+            }
             Command::DeleteAddon(file) => {
                 addons::delete(self.jar_type()?, &file)?;
                 self.note_change();
