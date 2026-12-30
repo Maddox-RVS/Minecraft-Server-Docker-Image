@@ -943,13 +943,13 @@ impl Service {
     /// Imports the checked upload and removes it from the upload folder.
     ///
     /// `name` is the name for a world, the address for a resource pack or the world for a data pack,
-    /// and is ignored for an add-on. The checked upload stays available after a failure.
+    /// and is ignored for anything else. The checked upload stays available after a failure.
     ///
     /// # Errors
     ///
     /// Returns an error if nothing is checked, another job holds the side slot, the name is not
-    /// allowed or taken, or a file cannot be moved. Add-ons are also refused while the server is
-    /// not off, and data packs while it starts or stops.
+    /// allowed or taken, the version has no icons, or a file cannot be moved. Add-ons are also
+    /// refused while the server is not off, and data packs while it starts or stops.
     pub fn import(&self, name: &str) -> Result<()> {
         let job = self.claim("Importing", Needs::Side)?;
         let checked = self.state().checked.take().context("there's nothing to import")?;
@@ -980,8 +980,8 @@ impl Service {
             Checked::DataPack { file, name: pack, staging, upload } => (|| {
                 // Keeps the server from starting or stopping while its world changes
                 let _main_job = self.claim("Importing", Needs::Main)?;
-                packs::install(file, pack, name, staging.is_some())?;
-                let restart = self.reload_packs(name, "Added", std::slice::from_ref(pack), packs::needs_restart(file))?;
+                let partly = packs::install(file, pack, name, staging.is_some())?;
+                let restart = self.reload_packs(name, "Added", std::slice::from_ref(pack), partly)?;
                 let end = if restart { RESTART_HINT } else { "" };
                 Ok((format!("Added {} to \"{name}\"{end}", packs::label(pack)), upload))
             })(),
@@ -1028,14 +1028,18 @@ impl Service {
             self.note_change();
             return Ok(true);
         }
-        let names: Vec<&str> = files.iter().map(|file| packs::label(file)).collect();
+        // A long list would flood the chat
+        let names = match files {
+            [_, _, _, _, ..] => files.len().to_string(),
+            _ => files.iter().map(|file| packs::label(file)).collect::<Vec<_>>().join(", "),
+        };
         let (color, end) = match change {
             "Removed" => ("red", "from the server, reloading..."),
             "Disabled" => ("red", "on the server, reloading..."),
             _ => ("green", "on the server, reloading..."),
         };
         let what = if files.len() == 1 { "datapack" } else { "datapacks" };
-        let parts = [(format!("{change} "), color), (names.join(", "), "aqua"), (format!(" {what} {end}"), "gray")];
+        let parts = [(format!("{change} "), color), (names, "aqua"), (format!(" {what} {end}"), "gray")];
         self.tell("Datapacks", &parts)?;
         // Paper's own "reload" also restarts plugins, which many of them don't survive
         let is_paper = selected.is_some_and(|server| server.jar_type == JarType::Paper);
@@ -1090,13 +1094,13 @@ impl Service {
             };
             checked.with_context(|| format!("{file} can't be installed"))?;
         }
-        let (mut names, mut files) = (vec![], vec![]);
+        let (mut names, mut files, mut partly) = (vec![], vec![], false);
         for download in &downloads {
             let error = || format!("only {} of {} could be installed", names.len(), downloads.len());
             let file = download.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let name = match world {
                 Some(world) => {
-                    packs::install(&download.path, &file, world, true).with_context(error)?;
+                    partly |= packs::install(&download.path, &file, world, true).with_context(error)?;
                     files.push(file.clone());
                     packs::label(&file).to_string()
                 }
@@ -1105,7 +1109,9 @@ impl Service {
             // A new version can have another name, which the installation does not recognize
             for (old_file, _) in old.iter().filter(|(old_file, origin)| origin.project == download.project && **old_file != file) {
                 match world {
-                    Some(world) if packs::list(world).iter().any(|pack| pack.file == *old_file) => packs::delete(world, old_file)?,
+                    Some(world) if packs::list(world).iter().any(|pack| pack.file == *old_file) => {
+                        partly |= packs::delete(world, old_file)?.unwrap_or(false);
+                    }
                     None if addons::list(jar_type).iter().any(|addon| addon.file == *old_file) => addons::delete(jar_type, old_file)?,
                     _ => {}
                 }
@@ -1115,7 +1121,6 @@ impl Service {
         let mut end = "";
         if let Some(world) = world {
             let updates = downloads.iter().all(|download| old.values().any(|origin| origin.project == download.project));
-            let partly = downloads.iter().any(|download| packs::needs_restart(&download.path));
             if self.reload_packs(world, if updates { "Updated" } else { "Added" }, &files, partly)? {
                 end = RESTART_HINT;
             }

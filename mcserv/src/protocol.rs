@@ -220,7 +220,7 @@ pub enum Command {
     /// Imports the checked upload.
     ///
     /// The text is the name for an imported world, or the address from which players download a
-    /// resource pack, or the world for a data pack. It is ignored for an add-on.
+    /// resource pack, or the world for a data pack. It is ignored for anything else.
     Import(String),
     /// Changes the address in the link to the uploaded resource pack.
     SetPackAddress(String),
