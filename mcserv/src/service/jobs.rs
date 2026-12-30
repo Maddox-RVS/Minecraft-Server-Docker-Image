@@ -911,7 +911,8 @@ impl Service {
     /// # Errors
     ///
     /// Returns an error if nothing is checked, another job holds the side slot, the name is not
-    /// allowed or taken, or a file cannot be moved.
+    /// allowed or taken, or a file cannot be moved. Add-ons are also refused while the server is
+    /// not off.
     pub fn import(&self, name: &str) -> Result<()> {
         let job = self.claim("Importing", Needs::Side)?;
         let checked = self.state().checked.take().context("there's nothing to import")?;
@@ -925,11 +926,13 @@ impl Service {
                 Ok((format!("Imported \"{name}\""), upload))
             })(),
             Checked::Addons(bundle, upload) => (|| {
+                // Keeps the server from starting while its add-ons change
+                let _main_job = self.claim("Importing", Needs::Main)?;
+                ensure!(!session::is_running(), "stop the server first");
                 let jar_type = self.jar_type()?;
                 for (index, found) in bundle.found.iter().enumerate() {
                     let error = || format!("{} couldn't be installed, after {index} others were", found.addon.name);
                     addons::install(&found.path, jar_type, bundle.staging.is_some()).with_context(error)?;
-                    self.note_change();
                 }
                 let what = match &bundle.found[..] {
                     [only] => only.addon.name.clone(),
@@ -964,9 +967,10 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// Returns an error if another job holds the side slot.
+    /// Returns an error if the server is running or another job is in progress.
     pub fn begin_install(self: &Arc<Self>, releases: Vec<String>) -> Result<()> {
-        self.spawn("Installing", Needs::Side, move |service, job| {
+        ensure!(!session::is_running(), "stop the server first");
+        self.spawn("Installing", Needs::Both, move |service, job| {
             let staging = archive::new_staging("modrinth")?;
             let result = service.install_releases(job, &releases, &staging);
             fs::remove_dir_all(&staging).ok();
@@ -1002,7 +1006,6 @@ impl Service {
         for download in &downloads {
             let error = || format!("only {} of {} could be installed", names.len(), downloads.len());
             let addon = addons::install(&download.path, jar_type, true).with_context(error)?;
-            self.note_change();
             // A new version can have another name inside, which the installation does not recognize
             for (file, _) in old.iter().filter(|(file, origin)| origin.project == download.project && **file != addon.file) {
                 if addons::list(jar_type).iter().any(|installed| installed.file == *file) {

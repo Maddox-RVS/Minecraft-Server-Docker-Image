@@ -303,6 +303,10 @@ pub fn act(app: &mut App, act: Act, step: isize) {
         Act::BackupKeep => change_keep(app, step),
         Act::Backup(file) => backup_menu(app, &file),
 
+        Act::BrowseAddons | Act::UpdateAddons | Act::UploadAddon if app.snapshot.phase != Phase::Stopped => {
+            let what = if jar_type(app) == JarType::Fabric { "mods" } else { "plugins" };
+            app.show(Tone::Bad, format!("Stop the server first to change its {what}"));
+        }
         Act::BrowseAddons => app.popups.push(Popup::Browse(Browser::default())),
         Act::UpdateAddons => app.popups.push(Popup::Browse(Browser::for_updates(app.updates()))),
         Act::UploadAddon => app.popups.push(Popup::Upload(UploadPopup::new(UploadKind::Addon))),
@@ -479,14 +483,18 @@ fn addon_menu(app: &mut App, file: &str) {
     let label = if addon.enabled { "Disable" } else { "Enable" };
     let mut entries = vec![];
     if let Some((project, version)) = app.origins.get(file).and_then(|origin| Some((origin.project.clone(), origin.update.as_ref()?))) {
-        let browser = Popup::Browse(Browser::for_updates(vec![project]));
-        entries.push(Entry::new(&format!("Update to {}", printable(version)), Choice::Open(Box::new(browser))));
+        let label = format!("Update to {}", printable(version));
+        entries.push(if app.snapshot.phase == Phase::Stopped {
+            Entry::new(&label, Choice::Open(Box::new(Popup::Browse(Browser::for_updates(vec![project])))))
+        } else {
+            Entry::disabled(&label)
+        });
     }
     if app.snapshot.phase == Phase::Stopped {
         let command = Command::SetAddonEnabled { file: file.into(), enabled: !addon.enabled };
         entries.push(Entry::new(label, Choice::Send(command)));
     } else {
-        lines.push(format!("Stop the server first to {} or delete it.", label.to_lowercase()));
+        lines.push("Stop the server first to change it.".into());
         entries.extend([Entry::disabled(label), Entry::disabled("Delete")]);
         app.popups.push(Popup::Menu(Menu { title: addon.name, lines, entries, selected: 0 }));
         return;

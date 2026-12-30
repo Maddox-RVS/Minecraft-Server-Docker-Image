@@ -755,8 +755,8 @@ fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
         item_button(app, buffer, columns[2], &format!("Update {updates}"), STONE_SURFACE, Act::UpdateAddons);
     }
     let inner = panel(buffer, list, title);
-    if app.snapshot.restart_needed {
-        text_right(buffer, list.right() - 2, list.y, " Restart to apply ", NOTICE, true);
+    if app.snapshot.phase != Phase::Stopped {
+        text_right(buffer, list.right() - 2, list.y, " Stop the server to change ", NOTICE, true);
     }
     if app.snapshot.addons.is_empty() {
         text(buffer, inner.x, inner.y, inner.width, &format!("No {folder} yet"), FAINT, false);
@@ -1300,6 +1300,13 @@ mod tests {
         app.snapshot.addons =
             vec![Addon { file: "b.jar".into(), name: "B".into(), version: "1".into(), size: 5, enabled: true }];
         app.on_message(Message::Origins(Ok([("b.jar".into(), Origin { project: "b".into(), update: None })].into())));
+        for act in [Act::BrowseAddons, Act::UploadAddon, Act::UpdateAddons] {
+            tabs::act(&mut app, act, 0);
+            assert!(app.popups.is_empty());
+            assert!(render(&mut app, 64, 20).contains("Stop the server"));
+        }
+        app.toast = None;
+        app.snapshot.phase = Phase::Stopped;
         tabs::act(&mut app, Act::BrowseAddons, 0);
         app.receive_messages();
         let page = |ids: &[&str], next| Ok(Page { projects: ids.iter().map(|id| found(id)).collect(), next });
@@ -1359,6 +1366,7 @@ mod tests {
         assert_eq!(app.updates(), ["a"]);
         let screen = render(&mut app, 64, 20);
         assert!(screen.contains("Update 1") && screen.contains("update available"), "{screen}");
+        app.snapshot.phase = Phase::Stopped;
         tabs::act(&mut app, Act::Addon("a.jar".into()), 0);
         assert!(render(&mut app, 64, 20).contains("Update to 2.0"));
         press(&mut app, &[KeyCode::Enter]);
@@ -1421,6 +1429,7 @@ mod tests {
     fn long_reviews_scroll() {
         let mut app = app();
         app.tab = Tab::Addons;
+        app.snapshot.phase = Phase::Stopped;
         tabs::act(&mut app, Act::UploadAddon, 0);
         press(&mut app, &[KeyCode::Enter]);
         let name = app.snapshot.uploads[0].name.clone();
