@@ -130,13 +130,13 @@ fn draw_footer(app: &App, buffer: &mut Buffer, area: Rect) {
     fill(buffer, area, PANEL_DARK);
     let keys: &[(&str, &str)] = match (app.popups.last(), app.tab) {
         (Some(popup), _) => popup.keys(),
-        (_, Tab::Console) if app.arrows_choose() => {
-            &[("▲ ▼", "choose"), ("Tab", "complete"), ("Enter", "send"), ("◀ ▶", "move"), ("Esc", "clear")]
+        (_, Tab::Console) if !app.suggestions().words.is_empty() => {
+            &[("▲ ▼", "choose"), ("Tab", "complete"), ("Enter", "send"), ("Ctrl+▲ ▼", "history")]
         }
         (_, Tab::Console) if !app.console.input.is_empty() => {
-            &[("Enter", "send"), ("Tab", "complete"), ("◀ ▶", "move"), ("Esc", "clear"), ("▲ ▼", "history")]
+            &[("Enter", "send"), ("◀ ▶", "move"), ("Esc", "clear"), ("Ctrl+▲ ▼", "history")]
         }
-        (_, Tab::Console) => &[("Enter", "send"), ("▲ ▼", "history"), ("PgUp PgDn", "scroll"), ("Tab", "next tab"), ("Ctrl+C", "disconnect")],
+        (_, Tab::Console) => &[("Enter", "send"), ("Ctrl+▲ ▼", "history"), ("PgUp PgDn", "scroll"), ("Tab", "next tab"), ("Ctrl+C", "disconnect")],
         (_, Tab::Diagnostics) => &[("Tab", "next tab"), ("Q", "disconnect")],
         _ => &[("Tab", "next tab"), ("▲ ▼", "move"), ("Enter", "select"), ("Q", "disconnect")],
     };
@@ -1000,7 +1000,7 @@ mod tests {
     use crate::protocol::Command;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
     use crate::addons::Addon;
@@ -1658,7 +1658,7 @@ mod tests {
     }
 
     #[test]
-    fn arrows_choose_suggestions_or_earlier_commands() {
+    fn suggestions_and_history_have_their_own_keys() {
         use KeyCode::{Backspace, Char, Down, Enter, Esc, Up};
         let mut app = app();
         app.tab = Tab::Console;
@@ -1668,13 +1668,19 @@ mod tests {
             press(app, keys);
             assert_eq!(app.console.input.value(), text, "{keys:?}");
         };
-        for command in ["/time", "list"] {
+        let recall = |app: &mut App, key: KeyCode, text: &str| {
+            app.on_key(KeyEvent::new(key, KeyModifiers::CONTROL));
+            assert_eq!(app.console.input.value(), text, "{key:?}");
+        };
+        recall(&mut app, Up, "");
+        for command in ["/ti", "list"] {
             app.on_paste(command);
             press(&mut app, &[Enter]);
         }
-        // While there are suggestions, they move the highlight and around the end
+        // The arrows move the highlight and around the end
         app.on_paste("/ti");
-        assert!(render(&mut app, 64, 20).contains("▲ ▼ choose"));
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("▲ ▼ choose") && screen.contains("history"), "{screen}");
         for (key, highlighted) in [(Down, "▌ title"), (Down, "▌ time"), (Up, "▌ title")] {
             check(&mut app, &[key], "/ti");
             assert!(render(&mut app, 64, 20).contains(highlighted));
@@ -1682,19 +1688,25 @@ mod tests {
         check(&mut app, &[KeyCode::Tab], "/title ");
         // Typing starts over at the first suggestion
         check(&mut app, &[Esc, Char('t'), Down, Char('i'), KeyCode::Tab], "time ");
-        // Without text, they go through the history and back
-        check(&mut app, &[Esc, Up], "list");
-        assert!(render(&mut app, 64, 20).contains("▲ ▼ history"));
-        check(&mut app, &[Up], "/time");
-        // An earlier command with a slash does not stop them
-        check(&mut app, &[Down], "list");
+        // They never bring back a command
+        check(&mut app, &[Esc, Up], "");
         check(&mut app, &[Down], "");
-        // Once edited, it is like any other text
-        check(&mut app, &[Up, Up, Backspace, Backspace], "/ti");
-        check(&mut app, &[Up, KeyCode::Tab], "/title ");
-        // Without suggestions, the history is available
-        check(&mut app, &[Esc, Char('/'), Char('x'), Up], "list");
-        check(&mut app, &[Down], "/x");
+        // With Ctrl, they go through the history and return to the unfinished text
+        check(&mut app, &[Char('t'), Char('i')], "ti");
+        recall(&mut app, Up, "list");
+        recall(&mut app, Char('p'), "/ti");
+        recall(&mut app, Up, "/ti");
+        // An earlier command has suggestions like any other text
+        check(&mut app, &[Down], "/ti");
+        assert!(render(&mut app, 64, 20).contains("▌ title"));
+        recall(&mut app, Char('n'), "list");
+        recall(&mut app, Down, "ti");
+        recall(&mut app, Down, "ti");
+        // An edited command counts as new text
+        recall(&mut app, Up, "list");
+        check(&mut app, &[Backspace], "lis");
+        recall(&mut app, Up, "list");
+        recall(&mut app, Down, "lis");
     }
 
     #[test]

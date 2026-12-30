@@ -412,14 +412,6 @@ impl App {
         completion::suggest(self.console.input.before_cursor(), &self.console.usages, &players)
     }
 
-    /// Returns whether the up and down keys choose a suggestion instead of an earlier command.
-    ///
-    /// They do while there are suggestions. A command that was brought back from the history has to be
-    /// edited first, so that the keys can move past it.
-    pub fn arrows_choose(&self) -> bool {
-        self.console.recalled.is_none() && !self.suggestions().words.is_empty()
-    }
-
     /// Requests the usage that is missing for suggestions, in the background.
     fn fetch_usage(&mut self) {
         if self.snapshot.phase != Phase::Running {
@@ -616,6 +608,8 @@ impl App {
                     self.console.highlighted = 0;
                     self.console.recalled = None;
                 }
+                KeyCode::Up | KeyCode::Char('p') if self.popups.is_empty() && self.tab == Tab::Console => self.recall(-1),
+                KeyCode::Down | KeyCode::Char('n') if self.popups.is_empty() && self.tab == Tab::Console => self.recall(1),
                 _ => {}
             }
             return;
@@ -690,38 +684,40 @@ impl App {
         }
     }
 
+    /// Brings back the previous (-1) or next (1) command from the history.
+    ///
+    /// After the newest one comes the text that was being typed before.
+    fn recall(&mut self, step: isize) {
+        let console = &mut self.console;
+        let index = match console.recalled {
+            None if step > 0 || console.history.is_empty() => return,
+            None => {
+                console.draft = console.input.value().into();
+                console.history.len() - 1
+            }
+            Some(index) => index.saturating_add_signed(step),
+        };
+        console.highlighted = 0;
+        console.recalled = Some(index).filter(|index| *index < console.history.len());
+        let command = console.recalled.map(|index| console.history[index].clone());
+        console.input = TextField::new(command.unwrap_or_else(|| std::mem::take(&mut console.draft)));
+    }
+
     /// Handles a key press in the Console tab.
     fn on_console_key(&mut self, key: KeyCode) {
-        if matches!(key, KeyCode::Up | KeyCode::Down) && self.arrows_choose() {
+        if matches!(key, KeyCode::Up | KeyCode::Down) {
             return self.highlight(if key == KeyCode::Down { 1 } else { -1 });
         }
         let console = &mut self.console;
         if !matches!(key, KeyCode::PageUp | KeyCode::PageDown) {
             console.highlighted = 0;
         }
-        let recall = |console: &mut Console, index: Option<usize>| {
-            console.recalled = index;
-            let command = index.and_then(|index| console.history.get(index)).cloned();
-            console.input = TextField::new(command.unwrap_or_else(|| std::mem::take(&mut console.draft)));
-        };
         match key {
             KeyCode::Char(_) if console.input.len() >= 500 => {}
             KeyCode::Esc => {
                 console.input = TextField::default();
                 console.recalled = None;
                 console.scroll = 0;
-            }
-            KeyCode::Up if !console.history.is_empty() => {
-                if console.recalled.is_none() {
-                    console.draft = console.input.value().into();
-                }
-                let index = console.recalled.map_or(console.history.len() - 1, |index| index.saturating_sub(1));
-                recall(console, Some(index));
-            }
-            KeyCode::Down => {
-                if let Some(index) = console.recalled {
-                    recall(console, Some(index + 1).filter(|index| *index < console.history.len()));
-                }
             }
             KeyCode::PageUp => console.scroll = (console.scroll + 10).min(console.lines.len()),
             KeyCode::PageDown => console.scroll = console.scroll.saturating_sub(10),

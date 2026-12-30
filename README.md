@@ -320,7 +320,7 @@ The mouse works too. The bottom line always shows the keys you can use.
 | Tab | What you do there |
 |---|---|
 | **Server** | Start, stop and restart. Change the jar type and version. |
-| **Console** | See the server's output and type commands. Suggestions appear while you type. Pick one with the arrow keys, and press Tab to fill it in. |
+| **Console** | See the server's output and type commands. Suggestions appear while you type. Pick one with Up and Down, and press Tab to fill it in. Ctrl+Up and Ctrl+Down (or Ctrl+P and Ctrl+N) bring back earlier commands. |
 | **Players** | Turn the whitelist on or off, add players, and make them operators, kick them or ban them. |
 | **Worlds** | Create or upload worlds. Press Enter on a world to use, download, rename or delete it, or to change its data packs. |
 | **Backups** | Back up now, choose the times for daily backups, and how many to keep. Press Enter on a backup to load, download or delete it. |
