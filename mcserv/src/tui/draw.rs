@@ -85,8 +85,9 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
 fn draw_sidebar(app: &mut App, buffer: &mut Buffer, area: Rect) {
     fill(buffer, area, PANEL_DARK);
     let jar_type = tabs::jar_type(app);
-    let tall = area.height >= Tab::ALL.len() as u16 * 3;
-    for (index, tab) in Tab::ALL.into_iter().enumerate() {
+    let shown = Tab::shown(jar_type);
+    let tall = area.height >= shown.len() as u16 * 3;
+    for (index, tab) in shown.into_iter().enumerate() {
         let selected = tab == app.tab;
         let height = if tall { 3 } else { 1 };
         let top = area.y + index as u16 * height + if tall { 0 } else { 1 };
@@ -738,14 +739,7 @@ fn leftover(count: usize, keep: usize) -> Option<Line> {
 /// Draws the Plugins or Mods tab.
 fn draw_addons(app: &mut App, buffer: &mut Buffer, area: Rect, gap: u16) {
     let jar_type = tabs::jar_type(app);
-    let Some(folder) = addons::folder(jar_type) else {
-        let inner = panel(buffer, area, "Plugins and mods");
-        let hint = "Vanilla can't use plugins or mods. Switch the jar type in the Server tab to Paper for plugins, or to Fabric for mods.";
-        for (row, line) in wrap(hint, inner.width.into()).iter().enumerate() {
-            text(buffer, inner.x, inner.y + row as u16, inner.width, line, MUTED, false);
-        }
-        return;
-    };
+    let Some(folder) = addons::folder(jar_type) else { return };
     let [top, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).spacing(gap).areas(area);
     let title = if jar_type == JarType::Fabric { "Mods" } else { "Plugins" };
     let updates = app.updates(None).len();
@@ -1114,6 +1108,29 @@ mod tests {
         }
         app.tab = Tab::Settings;
         assert!(render(&mut app, 80, 24).contains("hard"), "numbers from old versions get names");
+    }
+
+    #[test]
+    fn vanilla_has_no_tab_for_plugins() {
+        let mut app = app();
+        app.tab = Tab::Addons;
+        let mut vanilla = snapshot();
+        vanilla.config.as_mut().unwrap().server.jar_type = JarType::Vanilla;
+        app.on_message(Message::Snapshot(Box::new(vanilla)));
+        assert_eq!(app.tab, Tab::Server);
+        for (width, height) in [(64, 20), (110, 42)] {
+            let screen = render(&mut app, width, height);
+            assert!(!screen.contains("Plugins") && !screen.contains("Mods") && screen.contains("Diagnostics"), "{screen}");
+        }
+        app.tab = Tab::Backups;
+        press(&mut app, &[KeyCode::Tab]);
+        assert_eq!(app.tab, Tab::Settings);
+        press(&mut app, &[KeyCode::BackTab]);
+        assert_eq!(app.tab, Tab::Backups);
+        press(&mut app, &[KeyCode::Char('7')]);
+        assert_eq!(app.tab, Tab::Diagnostics);
+        press(&mut app, &[KeyCode::Char('8'), KeyCode::Tab]);
+        assert_eq!(app.tab, Tab::Server);
     }
 
     #[test]
