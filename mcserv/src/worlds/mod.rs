@@ -196,12 +196,13 @@ pub fn folders(name: &str) -> Result<Vec<PathBuf>> {
 
 /// Lists every world: generated ones, new ones, and deleted ones that still have backups.
 ///
-/// The active world comes first and deleted ones come last.
+/// The active world comes first and deleted ones come last. The active world is missing if nothing of
+/// it exists, unless the server is `running` and about to generate it.
 ///
 /// # Errors
 ///
 /// Returns an error if `HOME` is not set.
-pub fn list(active: &str) -> Result<Vec<World>> {
+pub fn list(active: &str, running: bool) -> Result<Vec<World>> {
     let names = folder_names(&worlds_dir()?);
     let is_part = |name: &str| {
         PARTS.iter().any(|(suffix, _)| {
@@ -226,13 +227,15 @@ pub fn list(active: &str) -> Result<Vec<World>> {
     folder_names(&new_worlds_dir()?).iter().filter_map(|name| name.strip_suffix(".toml")).for_each(|name| {
         add(name, WorldState::New);
     });
-    add(active, WorldState::New);
+    if running {
+        add(active, WorldState::New);
+    }
     folder_names(&crate::server::backups_dir()?)
         .iter()
         .filter(|name| !backups::list(name).is_empty())
         .for_each(|name| add(name, WorldState::OnlyBackups));
     let mut worlds: Vec<World> = worlds.into_values().collect();
-    worlds.sort_by_key(|world| (!world.active, world.state == WorldState::OnlyBackups));
+    worlds.sort_by_key(|world| (world.state == WorldState::OnlyBackups, !world.active));
     Ok(worlds)
 }
 
@@ -305,6 +308,13 @@ pub fn is_free(name: &str) -> Result<bool> {
         && !folder_names(&crate::server::backups_dir()?).iter().any(same))
 }
 
+/// Returns a name that no world or backup uses: `name` itself, or `name` with a number.
+pub fn free_name(name: &str) -> String {
+    let free = |name: &String| is_free(name).unwrap_or(false);
+    let numbered = (2..).map(|number| format!("{name} {number}"));
+    std::iter::once(name.to_string()).chain(numbered).take(10_000).find(free).unwrap_or_else(|| name.into())
+}
+
 /// Saves the options of a new world, which is generated the first time the server starts with it.
 ///
 /// # Errors
@@ -348,12 +358,10 @@ pub fn rename(from: &str, to: &str) -> Result<()> {
 
 /// Deletes a world and keeps its backups.
 ///
-/// If the world is `active`, a new world with the same name takes its place.
-///
 /// # Errors
 ///
 /// Returns an error if there is no such world or a folder cannot be moved.
-pub fn delete(name: &str, active: bool) -> Result<()> {
+pub fn delete(name: &str) -> Result<()> {
     ensure!(check_name(name).is_ok() || folders(name)?.iter().any(|path| path.is_dir()), "there is no such world");
     // Moving the folders first keeps a partly deleted world out of the list
     let staging = archive::new_staging("delete")?;
@@ -364,10 +372,6 @@ pub fn delete(name: &str, active: bool) -> Result<()> {
     fs::remove_dir_all(&staging).ok();
     for path in [new_world_path(name)?, last_used_path(name)?] {
         fs::remove_file(path).ok();
-    }
-    if active {
-        // Default options replace the previous world's seed, which server.properties still has
-        write_file(&new_world_path(name)?, &toml::to_string(&NewWorld::named(name))?)?;
     }
     Ok(())
 }
@@ -406,7 +410,8 @@ pub fn install(layout: &import::Layout, name: &str) -> Result<()> {
 
 /// Prepares a world for a start, and returns the options it needs in `server.properties`.
 ///
-/// The folders that Paper creates are converted for the other jar types.
+/// The folders that Paper creates are converted for the other jar types. A world without saved
+/// options is generated with the default ones.
 ///
 /// # Errors
 ///
@@ -421,7 +426,8 @@ pub fn prepare(name: &str, jar_type: JarType, released: &str) -> Result<Vec<(&'s
         let hardcore = level::read(&folder)?.hardcore;
         return Ok(vec![("hardcore", hardcore.to_string())]);
     }
-    let Some(new) = new_world(name) else { return Ok(vec![]) };
+    // server.properties still has the seed of the previous world, so the defaults have to replace it
+    let new = new_world(name).unwrap_or_else(|| NewWorld::named(name));
     let kind = if WorldKind::available(released).contains(&new.kind) { new.kind } else { WorldKind::Normal };
     Ok(vec![
         ("level-seed", new.seed),

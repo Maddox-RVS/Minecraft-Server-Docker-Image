@@ -19,7 +19,7 @@ use crate::schedule::ClockTime;
 use crate::server::pack::Link;
 use crate::server::players::{self, List};
 use crate::server::{properties, server_dir, session, state_dir};
-use crate::worlds::{self, backups};
+use crate::worlds::{self, World, WorldState, backups};
 
 /// The options that the Settings tab does not show.
 ///
@@ -97,14 +97,17 @@ impl Service {
             }
             Command::CreateWorld(world) => {
                 let _job = self.claim("Creating a world", Needs::Side)?;
-                worlds::create(&world)
+                worlds::create(&world)?;
+                self.use_only_world()
             }
             Command::SelectWorld { name, restart } => self.select_world(&name, restart),
             Command::RenameWorld { from, to } => self.rename_world(&from, &to),
             Command::DeleteWorld(name) => self.delete_world(&name),
             Command::DeleteBackups(name) => {
-                let _job = self.claim("Deleting backups", Needs::Side)?;
-                backups::delete_all(&name)
+                let active = self.active_world()? == name;
+                let _job = self.claim("Deleting backups", if active { Needs::Both } else { Needs::Side })?;
+                backups::delete_all(&name)?;
+                if active { self.replace_missing_world(true) } else { Ok(()) }
             }
             Command::DownloadWorld(name) => self.begin_download_world(name),
             Command::BackUp => self.begin_backup(),
@@ -330,7 +333,48 @@ impl Service {
         self.change_pending_world(from, Some(to))
     }
 
+    /// Selects another world if the active one is missing.
+    ///
+    /// This is the first one in the list. If there is none, it is a name for the default world, which
+    /// the next start generates. A deleted world that still has backups counts as missing, unless
+    /// `keep_deleted` is set. Nothing happens while the server is running.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the change cannot be saved.
+    fn replace_missing_world(&self, keep_deleted: bool) -> Result<()> {
+        if session::is_running() {
+            return Ok(());
+        }
+        let active = self.active_world()?;
+        let worlds = worlds::list(&active, false)?;
+        let usable = |world: &&World| world.state != WorldState::OnlyBackups;
+        if worlds.iter().any(|world| world.active && (keep_deleted || usable(&world))) {
+            return Ok(());
+        }
+        let next = worlds.iter().find(usable).map(|world| world.name.clone());
+        let name = next.unwrap_or_else(|| worlds::free_name(worlds::DEFAULT_WORLD));
+        Self::change_pending(|pending| {
+            pending.remove("level-name");
+            Ok(())
+        })?;
+        properties::write(&server_dir()?, &BTreeMap::from([("level-name".into(), name)]))
+    }
+
+    /// Makes a world that was just added the active one if there was none.
+    ///
+    /// Nothing happens while a start is being prepared, because it has chosen its world already.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the change cannot be saved.
+    pub fn use_only_world(&self) -> Result<()> {
+        if self.state().main_job.is_some() { Ok(()) } else { self.replace_missing_world(true) }
+    }
+
     /// Deletes a world and what is recorded about it. Its backups are kept.
+    ///
+    /// If it was the active world, another one takes its place.
     ///
     /// # Errors
     ///
@@ -339,9 +383,12 @@ impl Service {
     fn delete_world(&self, name: &str) -> Result<()> {
         let _job = self.claim("Deleting a world", Needs::Both)?;
         let active = self.ensure_unused(name)?;
-        worlds::delete(name, active)?;
+        worlds::delete(name)?;
         fs::remove_file(state_dir()?.join("played").join(name)).ok();
         self.change_pending_world(name, None)?;
+        if active {
+            self.replace_missing_world(false)?;
+        }
         self.say(Tone::Info, format!("Deleted the world \"{name}\""));
         Ok(())
     }
