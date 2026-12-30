@@ -14,6 +14,7 @@ containerize action="start" *args:
             '# Ports on this machine, change them if something else already uses them' \
             'MINECRAFT_PORT=25565' \
             'SSH_PORT=2200' \
+            'PACK_PORT=25566' \
             '' \
             '# The most memory everything in the container can use, Minecraft gets about 75% of it' \
             'RAM=6G' > .env

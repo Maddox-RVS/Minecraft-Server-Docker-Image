@@ -47,8 +47,8 @@ pub const MUTED: Color = Color::Rgb(152, 147, 142);
 pub const FAINT: Color = Color::Rgb(100, 96, 92);
 /// Titles, warnings and work in progress.
 pub const GOLD: Color = Color::Rgb(255, 200, 64);
-/// The phrase next to the title, and reminders.
-pub const SPLASH: Color = Color::Rgb(255, 255, 85);
+/// Reminders in the corner of a panel.
+pub const NOTICE: Color = Color::Rgb(255, 255, 85);
 /// Versions, addresses and Minecraft's share of a graph.
 pub const DIAMOND: Color = Color::Rgb(94, 226, 216);
 /// Success, and switches that are on.

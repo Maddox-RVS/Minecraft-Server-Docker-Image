@@ -6,12 +6,14 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier};
 
 use super::app::{App, Target, capitalized};
+use super::field::TextField;
 use super::theme::*;
 use super::widgets::*;
 use crate::protocol::{Command, Review, UploadKind};
 use crate::provisioner::Version;
 use crate::provisioner::cfgmaker::JarType;
 use crate::schedule::parse_times;
+use crate::server::pack;
 use crate::server::players::List;
 use crate::worlds::archive::size_text;
 use crate::worlds::{self, NewWorld, WorldKind};
@@ -69,6 +71,49 @@ const NO: usize = 10_000;
 const YES: usize = 10_001;
 /// The switch in the version picker.
 const SWITCH: usize = 10_002;
+/// The text field.
+const FIELD: usize = 10_003;
+
+/// The focused part of a popup with buttons.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    /// The text field.
+    Field,
+    /// The button that goes ahead.
+    Yes,
+    /// The button that cancels.
+    No,
+}
+
+impl Focus {
+    /// Moves the focus with an arrow key or Tab. Other keys leave it where it is.
+    ///
+    /// Left and right only move between the buttons, as the field uses them for its cursor.
+    fn moved(self, key: KeyCode, has_field: bool) -> Self {
+        let next = match (self, key) {
+            (Focus::Field, KeyCode::Down | KeyCode::Up | KeyCode::Tab) => Focus::Yes,
+            (Focus::Field, KeyCode::BackTab) => Focus::No,
+            (Focus::Yes, KeyCode::Left | KeyCode::Right | KeyCode::Tab) => Focus::No,
+            (Focus::No, KeyCode::Left | KeyCode::Right | KeyCode::BackTab) => Focus::Yes,
+            (Focus::Yes | Focus::No, KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab) => Focus::Field,
+            _ => return self,
+        };
+        match (next, self) {
+            (Focus::Field, Focus::Yes) if !has_field => Focus::No,
+            (Focus::Field, _) if !has_field => Focus::Yes,
+            _ => next,
+        }
+    }
+
+    /// Returns which button is focused, as [`buttons`] expects it.
+    fn button(self) -> Option<bool> {
+        match self {
+            Focus::Field => None,
+            Focus::Yes => Some(true),
+            Focus::No => Some(false),
+        }
+    }
+}
 
 impl Popup {
     /// Handles a key press.
@@ -87,9 +132,12 @@ impl Popup {
     pub fn takes_text(&self) -> bool {
         match self {
             Popup::Menu(_) | Popup::Confirm(_) => false,
-            Popup::Input(_) | Popup::Versions(_) => true,
+            Popup::Input(input) => input.focus == Focus::Field,
+            Popup::Versions(_) => true,
             Popup::NewWorld(form) => form.focus < 2,
-            Popup::Upload(upload) => upload.kind == UploadKind::World && upload.review.is_some() && !upload.leaving,
+            Popup::Upload(upload) => {
+                upload.has_field() && upload.review.is_some() && !upload.leaving && upload.focus == Focus::Field
+            }
         }
     }
 
@@ -109,8 +157,14 @@ impl Popup {
                 menu.on_key(app, KeyCode::Enter)
             }
             Popup::Confirm(confirm) => confirm.answer(app, index == YES),
-            Popup::Input(input) if index == YES => input.on_key(app, KeyCode::Enter),
-            Popup::Input(_) => Step::Close,
+            Popup::Input(input) => match index {
+                YES => input.save(app),
+                NO => Step::Close,
+                _ => {
+                    input.focus = Focus::Field;
+                    Step::Stay
+                }
+            },
             Popup::Versions(picker) if index == SWITCH => picker.on_key(app, KeyCode::Tab),
             Popup::Versions(picker) => {
                 picker.selected = index;
@@ -144,6 +198,7 @@ impl Popup {
         match self {
             Popup::Input(input) if input.sent.as_ref() == Some(command) => {
                 input.sent = None;
+                input.focus = Focus::Field;
                 finish(app, &mut input.error, result)
             }
             Popup::NewWorld(form) if form.waiting && matches!(command, Command::CreateWorld(_)) => {
@@ -159,12 +214,20 @@ impl Popup {
     pub fn keys(&self) -> &'static [(&'static str, &'static str)] {
         match self {
             Popup::Menu(_) => &[("▲ ▼", "move"), ("Enter", "choose"), ("Esc", "back")],
-            Popup::Confirm(_) => &[("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "back")],
-            Popup::Input(_) => &[("Type", "text"), ("Enter", "save"), ("Esc", "back")],
+            Popup::Confirm(_) => &[("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "cancel")],
+            Popup::Input(input) if input.focus == Focus::Field => FIELD_KEYS,
+            Popup::Input(_) => BUTTON_KEYS,
             Popup::Versions(_) => &[("Type", "search"), ("▲ ▼", "move"), ("Tab", "snapshots"), ("Enter", "choose"), ("Esc", "back")],
-            Popup::NewWorld(_) => &[("▲ ▼", "move"), ("◀ ▶", "change"), ("Enter", "next"), ("Esc", "back")],
+            Popup::NewWorld(form) if form.focus < 2 => &[("▲ ▼", "move"), ("◀ ▶", "cursor"), ("Enter", "next"), ("Esc", "cancel")],
+            Popup::NewWorld(form) if form.focus < FORM_ROWS => &[("▲ ▼", "move"), ("◀ ▶", "change"), ("Esc", "cancel")],
+            Popup::NewWorld(_) => BUTTON_KEYS,
             Popup::Upload(upload) if upload.leaving => &[("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "back")],
-            Popup::Upload(_) => &[("▲ ▼", "move"), ("Enter", "choose"), ("Esc", "back")],
+            Popup::Upload(upload) => match &upload.review {
+                None => &[("▲ ▼", "move"), ("Enter", "import"), ("Del", "delete"), ("Esc", "close")],
+                Some(review) if review.error.is_some() => &[("Enter", "close"), ("Esc", "close")],
+                Some(_) if upload.focus == Focus::Field => &[("◀ ▶", "cursor"), ("Tab", "buttons"), ("Enter", "import"), ("Esc", "cancel")],
+                Some(_) => BUTTON_KEYS,
+            },
         }
     }
 
@@ -188,6 +251,11 @@ impl Popup {
         app.targets.extend(targets.into_iter().map(|(area, index)| (area, Target::Popup(index))));
     }
 }
+
+/// The keys of a text field above a pair of buttons.
+const FIELD_KEYS: &[(&str, &str)] = &[("◀ ▶", "cursor"), ("Tab", "buttons"), ("Enter", "save"), ("Esc", "cancel")];
+/// The keys of a pair of buttons below other parts.
+const BUTTON_KEYS: &[(&str, &str)] = &[("◀ ▶", "choose"), ("▲", "up"), ("Enter", "confirm"), ("Esc", "cancel")];
 
 /// Closes a popup after a success, or shows the error inside it and keeps it open.
 fn finish(app: &mut App, shown: &mut Option<String>, result: &Result<(), String>) -> Step {
@@ -235,18 +303,6 @@ fn paragraph(buffer: &mut Buffer, inner: Rect, y: u16, value: &str, color: Color
         text(buffer, inner.x, y + row as u16, inner.width, line, color, false);
     }
     y + lines.len() as u16
-}
-
-/// Draws a text field. If the text is too long, only its end is visible.
-fn field(buffer: &mut Buffer, area: Rect, value: &str, focused: bool) {
-    fill(buffer, area, PANEL_DARK);
-    let room = usize::from(area.width).saturating_sub(3);
-    let hidden = value.chars().count().saturating_sub(room);
-    let mut shown: String = value.chars().skip(hidden).collect();
-    if focused {
-        shown.push('█');
-    }
-    text(buffer, area.x + 1, area.y, area.width.saturating_sub(1), &shown, if focused { TEXT } else { MUTED }, false);
 }
 
 /// Highlights a row if it is focused.
@@ -418,6 +474,8 @@ pub enum InputKind {
     BackupKeep,
     /// The value of this option in `server.properties`.
     Property(String),
+    /// The address from which players download the uploaded resource pack.
+    PackAddress,
 }
 
 /// A popup with a text field.
@@ -427,8 +485,10 @@ pub struct Input {
     title: String,
     /// The explanation below the field.
     hint: String,
-    /// The text in the field.
-    value: String,
+    /// The field.
+    field: TextField,
+    /// The focused part.
+    focus: Focus,
     /// What the text is for.
     kind: InputKind,
     /// Why the text was refused.
@@ -440,8 +500,8 @@ pub struct Input {
 impl Input {
     /// Creates the popup with `value` as its initial text.
     pub fn popup(title: &str, hint: &str, value: &str, kind: InputKind) -> Popup {
-        let (title, hint, value) = (title.into(), hint.into(), value.into());
-        Popup::Input(Self { title, hint, value, kind, error: None, sent: None })
+        let (title, hint, field) = (title.into(), hint.into(), TextField::new(value));
+        Popup::Input(Self { title, hint, field, focus: Focus::Field, kind, error: None, sent: None })
     }
 
     /// Handles a key press.
@@ -449,22 +509,34 @@ impl Input {
         match key {
             KeyCode::Esc => return Step::Close,
             _ if self.sent.is_some() => {}
-            KeyCode::Char(character) => {
-                self.value.push(character);
-                self.error = None;
-            }
-            KeyCode::Backspace => {
-                self.value.pop();
-                self.error = None;
-            }
-            KeyCode::Enter => match self.command() {
-                Ok(command) => {
-                    self.sent = Some(command.clone());
-                    app.send(command);
+            KeyCode::Enter | KeyCode::Char(' ') if self.focus == Focus::No => return Step::Close,
+            KeyCode::Enter => return self.save(app),
+            KeyCode::Char(' ') if self.focus == Focus::Yes => return self.save(app),
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => self.focus = self.focus.moved(key, true),
+            _ if self.focus != Focus::Field => self.focus = self.focus.moved(key, true),
+            _ => {
+                if self.field.on_key(key) {
+                    self.error = None;
                 }
-                Err(error) => self.error = Some(error),
-            },
-            _ => {}
+            }
+        }
+        Step::Stay
+    }
+
+    /// Sends the text to the service, or shows why it is not valid.
+    fn save(&mut self, app: &mut App) -> Step {
+        if self.sent.is_some() {
+            return Step::Stay;
+        }
+        match self.command() {
+            Ok(command) => {
+                self.sent = Some(command.clone());
+                app.send(command);
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.focus = Focus::Field;
+            }
         }
         Step::Stay
     }
@@ -475,7 +547,7 @@ impl Input {
     ///
     /// Returns the message to show if the text is not valid.
     fn command(&self) -> Result<Command, String> {
-        let value = self.value.trim();
+        let value = self.field.value().trim();
         Ok(match &self.kind {
             // A new player only gets on the whitelist. The list has switches for the rest.
             InputKind::AddPlayer => {
@@ -495,7 +567,11 @@ impl Input {
                 let keep = value.parse().ok().filter(|keep| (1..=100).contains(keep)).ok_or("Enter a number from 1 to 100")?;
                 Command::SetBackupKeep(keep)
             }
-            InputKind::Property(key) => Command::SetProperty { key: key.clone(), value: self.value.clone() },
+            InputKind::Property(key) => Command::SetProperty { key: key.clone(), value: self.field.value().into() },
+            InputKind::PackAddress => {
+                pack::check_address(value).map_err(|error| capitalized(&error.to_string()))?;
+                Command::SetPackAddress(value.into())
+            }
         })
     }
 
@@ -508,9 +584,12 @@ impl Input {
         };
         let lines = wrap(note.0, 48).len().max(1) as u16;
         let inner = window(buffer, area, 54, 9 + lines, &self.title);
-        field(buffer, Rect::new(inner.x, inner.y + 1, inner.width, 1), &self.value, true);
+        let area = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+        self.field.draw(buffer, area, self.focus == Focus::Field);
         paragraph(buffer, inner, inner.y + 3, note.0, note.1);
-        buttons(buffer, inner, "Cancel", "Save", GREEN_SURFACE, None)
+        let mut targets = buttons(buffer, inner, "Cancel", "Save", GREEN_SURFACE, self.focus.button());
+        targets.push((area, FIELD));
+        targets
     }
 }
 
@@ -522,7 +601,7 @@ pub struct VersionPicker {
     /// The jar type whose versions are listed.
     jar_type: JarType,
     /// The text that the listed versions must contain.
-    search: String,
+    search: TextField,
     /// Whether previews are listed.
     snapshots: bool,
     /// The position of the selected version among the listed ones.
@@ -535,7 +614,7 @@ impl VersionPicker {
         let config = app.snapshot.config.as_ref();
         let jar_type = config.map(|config| config.server.jar_type).unwrap_or_default();
         let snapshots = config.is_some_and(|config| config.snapshots.get(jar_type));
-        let mut picker = Self { jar_type, search: String::new(), snapshots, selected: 0 };
+        let mut picker = Self { jar_type, search: TextField::default(), snapshots, selected: 0 };
         picker.select_current(app);
         picker
     }
@@ -557,7 +636,7 @@ impl VersionPicker {
             Some((jar_type, Ok(versions))) if *jar_type == self.jar_type => versions,
             _ => return vec![],
         };
-        let search = self.search.to_lowercase();
+        let search = self.search.value().to_lowercase();
         // The configured version is listed even if it is a preview, so that it can be selected
         let current = Self::current(app);
         versions
@@ -583,14 +662,6 @@ impl VersionPicker {
                 self.select_current(app);
                 app.send(Command::ShowSnapshots { jar_type: self.jar_type, shown: self.snapshots });
             }
-            KeyCode::Backspace => {
-                self.search.pop();
-                self.selected = 0;
-            }
-            KeyCode::Char(character) => {
-                self.search.push(character);
-                self.selected = 0;
-            }
             KeyCode::Enter => {
                 if let Some(version) = self.matching(app).get(self.selected).map(|version| version.id.clone()) {
                     if let Some(config) = &mut app.snapshot.config {
@@ -600,7 +671,11 @@ impl VersionPicker {
                     return Step::Close;
                 }
             }
-            _ => {}
+            _ => {
+                if self.search.on_key(key) {
+                    self.selected = 0;
+                }
+            }
         }
         Step::Stay
     }
@@ -615,7 +690,7 @@ impl VersionPicker {
         let mut targets = vec![(switch, SWITCH)];
 
         let search = Rect::new(inner.x, inner.y + 2, inner.width, 1);
-        field(buffer, search, &self.search, true);
+        self.search.draw(buffer, search, true);
         if self.search.is_empty() {
             text(buffer, search.x + 3, search.y, search.width, "Search", FAINT, false);
         }
@@ -666,11 +741,16 @@ impl VersionPicker {
 /// A popup with the options of a new world.
 #[derive(Clone)]
 pub struct NewWorldForm {
-    /// The options entered so far.
+    /// The options entered so far, except for the texts.
     world: NewWorld,
+    /// The field for the name.
+    name: TextField,
+    /// The field for the seed.
+    seed: TextField,
     /// The kinds of terrain that the selected version supports.
     kinds: Vec<WorldKind>,
-    /// The focused row, where [`FORM_ROWS`] stands for the button.
+    /// The focused row, where [`FORM_ROWS`] stands for the "Create" button and the number after it
+    /// for the "Cancel" button.
     focus: usize,
     /// Why the world was refused.
     error: Option<String>,
@@ -685,7 +765,8 @@ impl NewWorldForm {
     /// Creates an empty form.
     pub fn new(app: &App) -> Self {
         let kinds = WorldKind::available(&app.snapshot.released);
-        Self { world: NewWorld::named(""), kinds, focus: 0, error: None, waiting: false }
+        let (name, seed) = Default::default();
+        Self { world: NewWorld::named(""), name, seed, kinds, focus: 0, error: None, waiting: false }
     }
 
     /// Handles a key press.
@@ -697,23 +778,27 @@ impl NewWorldForm {
             return Step::Stay;
         }
         let typed = match self.focus {
-            0 => Some(&mut self.world.name),
-            1 => Some(&mut self.world.seed),
+            0 => Some(&mut self.name),
+            1 => Some(&mut self.seed),
             _ => None,
         };
         match (key, typed) {
-            (KeyCode::Up | KeyCode::BackTab, _) => self.focus = (self.focus + FORM_ROWS) % (FORM_ROWS + 1),
-            (KeyCode::Down | KeyCode::Tab, _) => self.focus = (self.focus + 1) % (FORM_ROWS + 1),
-            (KeyCode::Char(character), Some(value)) if value.chars().count() < 100 => {
-                value.push(character);
-                self.error = None;
-            }
-            (KeyCode::Backspace, Some(value)) => {
-                value.pop();
-                self.error = None;
-            }
-            (KeyCode::Enter, _) if self.focus == FORM_ROWS => return self.create(app),
+            (KeyCode::Enter | KeyCode::Char(' '), _) if self.focus == FORM_ROWS => return self.create(app),
+            (KeyCode::Enter | KeyCode::Char(' '), _) if self.focus > FORM_ROWS => return Step::Close,
+            (KeyCode::Left | KeyCode::Right, _) if self.focus >= FORM_ROWS => self.focus = 2 * FORM_ROWS + 1 - self.focus,
+            // Both buttons are in the same row
+            (KeyCode::Up, _) if self.focus >= FORM_ROWS => self.focus = FORM_ROWS - 1,
+            (KeyCode::Down, _) if self.focus >= FORM_ROWS => self.focus = 0,
+            (KeyCode::Up, _) if self.focus == 0 => self.focus = FORM_ROWS,
+            (KeyCode::Up | KeyCode::BackTab, _) => self.focus = (self.focus + FORM_ROWS + 1) % (FORM_ROWS + 2),
+            (KeyCode::Down | KeyCode::Tab, _) => self.focus = (self.focus + 1) % (FORM_ROWS + 2),
             (KeyCode::Enter, Some(_)) => self.focus += 1,
+            (KeyCode::Char(_), Some(field)) if field.len() >= 100 => {}
+            (_, Some(field)) => {
+                if field.on_key(key) {
+                    self.error = None;
+                }
+            }
             (KeyCode::Left, None) => self.change(-1),
             (KeyCode::Right | KeyCode::Enter | KeyCode::Char(' '), None) => self.change(1),
             _ => {}
@@ -736,8 +821,8 @@ impl NewWorldForm {
 
     /// Sends the new world to the service if its name is allowed.
     fn create(&mut self, app: &mut App) -> Step {
-        self.world.name = self.world.name.trim().into();
-        self.world.seed = self.world.seed.trim().into();
+        self.world.name = self.name.value().trim().into();
+        self.world.seed = self.seed.value().trim().into();
         match worlds::check_name(&self.world.name) {
             Ok(()) => {
                 self.waiting = true;
@@ -777,10 +862,10 @@ impl NewWorldForm {
             let x = line.x + 16;
             let box_area = Rect::new(x, line.y, line.right().saturating_sub(x + 2), 1);
             match index {
-                0 => field(buffer, box_area, &self.world.name, focused),
+                0 => self.name.draw(buffer, box_area, focused),
                 1 => {
-                    field(buffer, box_area, &self.world.seed, focused);
-                    if self.world.seed.is_empty() {
+                    self.seed.draw(buffer, box_area, focused);
+                    if self.seed.is_empty() {
                         text(buffer, box_area.x + 3, line.y, 20, "Random", FAINT, false);
                     }
                 }
@@ -791,7 +876,7 @@ impl NewWorldForm {
             targets.push((line, index));
         }
         paragraph(buffer, inner, inner.y + 7, note, if self.error.is_some() { BAD } else { FAINT });
-        let focus = (self.focus == FORM_ROWS).then_some(true);
+        let focus = (self.focus >= FORM_ROWS).then_some(self.focus == FORM_ROWS);
         targets.extend(buttons(buffer, inner, "Cancel", "Create", GREEN_SURFACE, focus));
         targets
     }
@@ -816,8 +901,10 @@ pub struct UploadPopup {
     missing: usize,
     /// The outcome of the check.
     review: Option<Review>,
-    /// The name for the imported world.
-    name: String,
+    /// The field for the name of a world or the address for a resource pack.
+    field: TextField,
+    /// The focused part of the outcome.
+    focus: Focus,
     /// Why the import failed.
     error: Option<String>,
     /// Whether the import was sent and there is no answer yet.
@@ -838,7 +925,8 @@ impl UploadPopup {
             checking: false,
             missing: 0,
             review: None,
-            name: String::new(),
+            field: TextField::default(),
+            focus: Focus::Field,
             error: None,
             importing: false,
             leaving: false,
@@ -853,7 +941,8 @@ impl UploadPopup {
             let review = app.snapshot.review.as_ref().filter(|review| Some(&review.upload) == self.current.as_ref());
             match review {
                 Some(review) => {
-                    self.name = review.name.clone();
+                    self.field = TextField::new(review.name.as_str());
+                    self.focus = if self.has_field() { Focus::Field } else { Focus::Yes };
                     self.review = Some(review.clone());
                 }
                 // The check ended without an outcome, for example after a restart of the container
@@ -867,6 +956,11 @@ impl UploadPopup {
             }
         }
         Step::Stay
+    }
+
+    /// Returns whether a text has to be entered for the import.
+    fn has_field(&self) -> bool {
+        self.kind != UploadKind::Addon
     }
 
     /// Returns to the list of uploads.
@@ -919,29 +1013,40 @@ impl UploadPopup {
         }
         match key {
             KeyCode::Esc => (self.leaving, self.delete_focused) = (true, false),
-            KeyCode::Enter => {
-                let name = self.name.trim().to_string();
-                if self.kind == UploadKind::World
-                    && let Err(error) = worlds::check_name(&name)
-                {
-                    self.error = Some(capitalized(&error.to_string()));
-                    return Step::Stay;
+            KeyCode::Enter | KeyCode::Char(' ') if self.focus == Focus::No => {
+                (self.leaving, self.delete_focused) = (true, false);
+            }
+            KeyCode::Enter => self.import(app),
+            KeyCode::Char(' ') if self.focus == Focus::Yes => self.import(app),
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = self.focus.moved(key, self.has_field());
+            }
+            _ if self.focus != Focus::Field => self.focus = self.focus.moved(key, self.has_field()),
+            _ => {
+                if self.field.on_key(key) {
+                    self.error = None;
                 }
-                self.importing = true;
-                self.error = None;
-                app.send(Command::Import(name));
             }
-            KeyCode::Char(character) if self.kind == UploadKind::World => {
-                self.name.push(character);
-                self.error = None;
-            }
-            KeyCode::Backspace if self.kind == UploadKind::World => {
-                self.name.pop();
-                self.error = None;
-            }
-            _ => {}
         }
         Step::Stay
+    }
+
+    /// Imports the checked upload if the entered text is valid.
+    fn import(&mut self, app: &mut App) {
+        let text = self.field.value().trim().to_string();
+        let valid = match self.kind {
+            UploadKind::World => worlds::check_name(&text),
+            UploadKind::ResourcePack => pack::check_address(&text),
+            UploadKind::Addon => Ok(()),
+        };
+        if let Err(error) = valid {
+            self.error = Some(capitalized(&error.to_string()));
+            self.focus = Focus::Field;
+            return;
+        }
+        self.importing = true;
+        self.error = None;
+        app.send(Command::Import(text));
     }
 
     /// Handles a key press in the list of uploads.
@@ -987,6 +1092,14 @@ impl UploadPopup {
             (NO, true) => self.leave(app, true),
             (YES, true) => self.leave(app, false),
             (NO, false) => self.on_key(app, KeyCode::Esc),
+            (FIELD, _) => {
+                self.focus = Focus::Field;
+                Step::Stay
+            }
+            (YES, false) if self.review.as_ref().is_some_and(|review| review.error.is_none()) && !self.importing => {
+                self.import(app);
+                Step::Stay
+            }
             (YES, false) => self.on_key(app, KeyCode::Enter),
             _ if self.review.is_none() => {
                 self.selected = index;
@@ -1002,6 +1115,7 @@ impl UploadPopup {
             UploadKind::World => "Upload a world",
             UploadKind::Addon if app.snapshot.config.as_ref().is_some_and(|config| config.server.jar_type == JarType::Fabric) => "Upload a mod",
             UploadKind::Addon => "Upload a plugin",
+            UploadKind::ResourcePack => "Upload a resource pack",
         };
         match &self.review {
             None => self.draw_waiting(app, buffer, area, title),
@@ -1014,6 +1128,7 @@ impl UploadPopup {
         const ROWS: usize = 5;
         let what = match self.kind {
             UploadKind::World => "Put a .zip or world folder in the upload folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
+            UploadKind::ResourcePack => "Put the .zip file of the pack in the upload folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
             UploadKind::Addon => "Put the .jar file in the upload folder. Connect with a file manager or SFTP app, using the same key as for SSH:",
         };
         let inner = window(buffer, area, 62, 18, title);
@@ -1046,7 +1161,7 @@ impl UploadPopup {
             text_right(buffer, line.right() - 2, line.y, &details, color, false);
             targets.push((line, index));
         }
-        text(buffer, inner.x, inner.bottom() - 1, inner.width, "Del removes a file, Esc closes this", FAINT, false);
+        text(buffer, inner.x, inner.bottom() - 1, inner.width, "Enter imports the selected file, Del deletes it", FAINT, false);
         targets
     }
 
@@ -1070,9 +1185,13 @@ impl UploadPopup {
         let notes: Vec<String> = review.notes.iter().flat_map(|note| wrap(&format!("• {note}"), 52)).collect();
         let error = self.error.as_deref().map(|error| wrap(error, 52)).unwrap_or_default();
         let inner = window(buffer, area, 58, (notes.len() + error.len()) as u16 + 9, title);
-        if self.kind == UploadKind::World {
-            text(buffer, inner.x, inner.y + 1, 6, "Name", MUTED, false);
-            field(buffer, Rect::new(inner.x + 6, inner.y + 1, inner.width - 6, 1), &self.name, !self.importing);
+        let mut targets = vec![];
+        if self.has_field() {
+            let label = if self.kind == UploadKind::World { "Name" } else { "Address" };
+            let end = text(buffer, inner.x, inner.y + 1, 8, label, MUTED, false) + 2;
+            let area = Rect::new(end, inner.y + 1, inner.right() - end, 1);
+            self.field.draw(buffer, area, !self.importing && self.focus == Focus::Field);
+            targets.push((area, FIELD));
         } else {
             text(buffer, inner.x, inner.y + 1, inner.width, &printable(&review.name), DIAMOND, true);
         }
@@ -1083,7 +1202,8 @@ impl UploadPopup {
             text(buffer, inner.x, inner.y + 3 + (notes.len() + index) as u16, inner.width, line, BAD, false);
         }
         let label = if self.importing { format!("{} Importing", spinner(app.tick)) } else { "Import".into() };
-        buttons(buffer, inner, "Cancel", &label, GREEN_SURFACE, Some(true))
+        targets.extend(buttons(buffer, inner, "Cancel", &label, GREEN_SURFACE, self.focus.button()));
+        targets
     }
 }
 

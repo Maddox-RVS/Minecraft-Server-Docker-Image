@@ -4,6 +4,7 @@ pub mod java;
 pub mod level;
 pub mod log;
 pub mod log4shell;
+pub mod pack;
 pub mod ping;
 pub mod players;
 pub mod properties;

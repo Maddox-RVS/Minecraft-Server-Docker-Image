@@ -16,6 +16,7 @@ use crate::protocol::{Command, Phase, Tone};
 use crate::provisioner::cfgmaker::JarType;
 use crate::provisioner::jarinstaller;
 use crate::schedule::ClockTime;
+use crate::server::pack::Link;
 use crate::server::players::{self, List};
 use crate::server::{properties, server_dir, session, state_dir};
 use crate::worlds::{self, backups};
@@ -36,7 +37,7 @@ pub const HIDDEN_PROPERTIES: [&str; 9] = [
 ];
 
 /// The options to show until the server has written its own list, with their default values.
-pub const FIRST_PROPERTIES: [(&str, &str); 8] = [
+pub const FIRST_PROPERTIES: [(&str, &str); 9] = [
     ("motd", "A Minecraft Server"),
     ("difficulty", "easy"),
     ("gamemode", "survival"),
@@ -45,6 +46,7 @@ pub const FIRST_PROPERTIES: [(&str, &str); 8] = [
     ("view-distance", "10"),
     ("spawn-protection", "16"),
     ("online-mode", "true"),
+    ("resource-pack", ""),
 ];
 
 /// The maximum number of times of day for automatic backups.
@@ -114,6 +116,11 @@ impl Service {
             Command::DownloadBackup(file) => self.begin_download_backup(file),
             Command::CheckUpload { kind, name } => self.begin_check(kind, name),
             Command::Import(name) => self.import(&name),
+            Command::SetPackAddress(address) => {
+                let properties = self.state().snapshot.properties.clone();
+                let link = properties::get(&properties, "resource-pack").and_then(Link::parse);
+                self.use_pack(&address, &link.context("there is no uploaded resource pack")?.checksum)
+            }
             Command::CancelImport => {
                 self.drop_checked();
                 Ok(())
@@ -199,6 +206,7 @@ impl Service {
         ensure!(session::is_running(), "the server isn't running");
         self.log().push(format!("> {command}"));
         mark_played(&self.active_world()?);
+        self.state().answer = None; // from here on, the output belongs to this command
         session::send(command)
     }
 
@@ -377,6 +385,11 @@ impl Service {
         } else if current.parse::<i64>().is_ok() {
             ensure!(value.parse::<i64>().is_ok(), "this setting has to be a whole number");
         }
-        self.set_properties(BTreeMap::from([(key.into(), value)]))
+        let mut changes = BTreeMap::from([(key.to_string(), value)]);
+        if key == "resource-pack" {
+            // The checksum belongs to the previous pack, and players refuse a pack that differs
+            changes.extend(self.pack_checksum(""));
+        }
+        self.set_properties(changes)
     }
 }
