@@ -7,6 +7,8 @@
 
 A Minecraft server in a Docker container, with a manager that runs in your terminal. Build it with one command, connect with `ssh`, and do everything else with the arrow keys, Enter or your mouse.
 
+![Choosing a Minecraft version and starting the server](assets/start.gif)
+
 ## Features
 
 - **Vanilla, Paper and Fabric**, in any Minecraft version they offer. The right Java version is picked for you.
@@ -327,6 +329,24 @@ The mouse works too. The bottom line always shows the keys you can use.
 | **Plugins** or **Mods** | Search on Modrinth, upload, update, disable and delete. Plugins are for Paper, mods for Fabric. Vanilla has neither, so this tab is hidden. |
 | **Settings** | Daily restarts, the server icon, the resource pack and the options of Minecraft itself. The less common ones are under **Advanced**. |
 | **Diagnostics** | How busy the computer and the server are. |
+
+### A closer look
+
+**Commands with Tab complete.** Pick a suggestion with Up and Down, and press Tab to fill it in.
+
+![Typing commands in the Console tab with suggestions](assets/console.gif)
+
+**A new world with data packs.** Choose the seed and the type of world, and add data packs from Modrinth.
+
+![Creating a world and adding a data pack to it](assets/worlds.gif)
+
+**Plugins and mods from Modrinth.** The search only shows what works with your version.
+
+![Searching for two plugins and installing them](assets/plugins.gif)
+
+**Backups.** Make one while the server runs, or choose a time for a daily one.
+
+![Making a backup and setting a daily backup time](assets/backups.gif)
 
 ### Good to know
 
