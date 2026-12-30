@@ -455,7 +455,9 @@ fn draw_details(buffer: &mut Buffer, area: Rect, project: &Project) {
     }
     lines.push((printable(&facts), MUTED, false));
     let page = format!("modrinth.com/project/{}", project.slug);
-    let description = wrap(&printable(&project.description), area.width.into());
+    // Some descriptions contain line breaks, which would use up the little room there is
+    let description = project.description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let description = wrap(&printable(&description), area.width.into());
     if area.height > 6 {
         lines.push((String::new(), TEXT, false));
     }

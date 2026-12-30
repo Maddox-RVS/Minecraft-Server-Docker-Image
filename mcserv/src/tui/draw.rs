@@ -1335,7 +1335,7 @@ mod tests {
             slug: id.into(),
             title: format!("Plugin {id}"),
             author: "someone".into(),
-            description: "Does a lot of useful things. ".repeat(6),
+            description: "Does a lot\nof useful things.\r\n".repeat(6),
             downloads: 1_234_567,
             version: "1.0".into(),
             preview: false,
@@ -1364,7 +1364,7 @@ mod tests {
         app.on_message(Message::Addons { query: String::new(), offset: 0, page: page(&["a", "b", "c"], None) });
         for (width, height) in [(64, 20), (100, 34), (200, 60)] {
             let screen = render(&mut app, width, height);
-            for part in ["Plugin a", "Plugin c", "installed", "1.2M", "Does a lot", "Most popular for Paper", "Cancel"] {
+            for part in ["Plugin a", "Plugin c", "installed", "1.2M", "Does a lot of", "Most popular for Paper", "Cancel"] {
                 assert!(screen.contains(part), "{width} {part}\n{screen}");
             }
             assert!(!screen.contains("Plugin z"));
