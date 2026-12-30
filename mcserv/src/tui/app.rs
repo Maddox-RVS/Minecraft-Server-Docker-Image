@@ -260,6 +260,10 @@ impl App {
 
     /// Sends a request to the service in the background. `report` turns the answer into a message.
     pub fn ask(&self, request: Request, report: impl FnOnce(Result<Response, String>) -> Message + Send + 'static) {
+        // Tests have no service and report the answers themselves
+        if cfg!(test) {
+            return;
+        }
         let sender = self.sender.clone();
         thread::spawn(move || {
             let reply = match Client::patient().request(&request) {

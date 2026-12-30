@@ -210,7 +210,7 @@ pub enum Command {
     CancelImport,
     /// Deletes an upload.
     DeleteUpload(String),
-    /// Installs these versions of plugins or mods from Modrinth.
+    /// Installs these versions of plugins or mods from Modrinth while the server is off.
     InstallAddons(Vec<String>),
     /// Deletes an installed plugin or mod by its file name while the server is off.
     DeleteAddon(String),
