@@ -66,7 +66,7 @@ pub struct Console {
     pub lines: Vec<String>,
     /// The command that is being typed.
     pub input: TextField,
-    /// The suggestion that was inserted last, while Tab goes through the suggestions.
+    /// The suggestion that was inserted last, while Tab or the arrow keys go through them.
     pub completion: Option<Completion>,
     /// How the commands of the running server are used.
     usages: Usages,
@@ -78,9 +78,11 @@ pub struct Console {
     history: Vec<String>,
     /// The position in the history of the command that was brought back, if there is one.
     recalled: Option<usize>,
+    /// The text that was being typed when the first command was brought back.
+    draft: String,
 }
 
-/// The suggestions that Tab goes through.
+/// The suggestions that Tab and the arrow keys go through.
 pub struct Completion {
     /// The suggestions for the text as it was before the first one was inserted.
     pub suggestions: Suggestions,
@@ -254,6 +256,16 @@ impl App {
         completion::suggest(self.console.input.before_cursor(), &self.console.usages, &players)
     }
 
+    /// Returns whether the up and down keys choose a suggestion instead of an earlier command.
+    ///
+    /// They do for text that starts with a slash, and while a suggestion is selected. A command that
+    /// was brought back from the history has to be edited first, so that the keys can move past it.
+    pub fn arrows_choose(&self) -> bool {
+        let console = &self.console;
+        let typed_slash = || console.input.value().starts_with('/') && !self.suggestions().words.is_empty();
+        console.recalled.is_none() && (console.completion.is_some() || typed_slash())
+    }
+
     /// Requests the usage that is missing for suggestions, in the background.
     fn fetch_usage(&mut self) {
         if self.snapshot.phase != Phase::Running {
@@ -408,6 +420,7 @@ impl App {
                 KeyCode::Char('u') if self.popups.is_empty() && self.tab == Tab::Console => {
                     self.console.input = TextField::default();
                     self.console.completion = None;
+                    self.console.recalled = None;
                 }
                 _ => {}
             }
@@ -477,6 +490,7 @@ impl App {
                 (word, new, count == 1)
             }
         };
+        self.console.recalled = None;
         self.console.input.replace_before_cursor(word.chars().count(), &new);
         // The next word can follow right away if there is nothing else to choose from
         if only && self.console.input.before_cursor() == self.console.input.value() {
@@ -486,27 +500,36 @@ impl App {
 
     /// Handles a key press in the Console tab.
     fn on_console_key(&mut self, key: KeyCode) {
+        if matches!(key, KeyCode::Up | KeyCode::Down) && self.arrows_choose() {
+            return self.complete(if key == KeyCode::Down { 1 } else { -1 });
+        }
         let console = &mut self.console;
         if !matches!(key, KeyCode::PageUp | KeyCode::PageDown) {
             console.completion = None;
         }
         let recall = |console: &mut Console, index: Option<usize>| {
             console.recalled = index;
-            console.input = TextField::new(index.and_then(|index| console.history.get(index)).cloned().unwrap_or_default());
+            let command = index.and_then(|index| console.history.get(index)).cloned();
+            console.input = TextField::new(command.unwrap_or_else(|| std::mem::take(&mut console.draft)));
         };
         match key {
             KeyCode::Char(_) if console.input.len() >= 500 => {}
             KeyCode::Esc => {
                 console.input = TextField::default();
+                console.recalled = None;
                 console.scroll = 0;
             }
             KeyCode::Up if !console.history.is_empty() => {
+                if console.recalled.is_none() {
+                    console.draft = console.input.value().into();
+                }
                 let index = console.recalled.map_or(console.history.len() - 1, |index| index.saturating_sub(1));
                 recall(console, Some(index));
             }
             KeyCode::Down => {
-                let index = console.recalled.map(|index| index + 1).filter(|index| *index < console.history.len());
-                recall(console, index);
+                if let Some(index) = console.recalled {
+                    recall(console, Some(index + 1).filter(|index| *index < console.history.len()));
+                }
             }
             KeyCode::PageUp => console.scroll = (console.scroll + 10).min(console.lines.len()),
             KeyCode::PageDown => console.scroll = console.scroll.saturating_sub(10),
@@ -525,7 +548,9 @@ impl App {
                 self.send(Command::Console(command));
             }
             _ => {
-                console.input.on_key(key);
+                if console.input.on_key(key) {
+                    console.recalled = None;
+                }
             }
         }
     }
