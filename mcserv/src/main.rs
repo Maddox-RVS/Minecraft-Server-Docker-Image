@@ -2,7 +2,8 @@
 //!
 //! The program has two modes. `mcserv service` runs the background service, which owns the
 //! Minecraft server. Without an argument it runs the terminal interface, which controls the service
-//! over a socket.
+//! over a socket. `mcserv diagnostics` opens the interface on the Diagnostics tab, for a screen that
+//! always shows it.
 
 pub mod addons;
 pub mod client;
@@ -16,6 +17,8 @@ pub mod stats;
 pub mod tui;
 pub mod worlds;
 
+use tui::Tab;
+
 /// Runs the service or the terminal interface, depending on the first argument.
 ///
 /// # Errors
@@ -26,6 +29,7 @@ fn main() -> anyhow::Result<()> {
         // The container starts one service
         Some("service") => service::run(),
         // Every SSH login starts its own interface
-        _ => tui::run(),
+        Some("diagnostics") => tui::run(Tab::Diagnostics),
+        _ => tui::run(Tab::Server),
     }
 }

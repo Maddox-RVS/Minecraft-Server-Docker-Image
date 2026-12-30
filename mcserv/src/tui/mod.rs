@@ -23,14 +23,15 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 
 use app::App;
+pub use tabs::Tab;
 
-/// Runs the TUI until the user disconnects.
+/// Runs the TUI until the user disconnects, starting on the given tab.
 ///
 /// # Errors
 ///
 /// Returns an error if standard input or output is not a terminal, or the terminal cannot be read
 /// or drawn to.
-pub fn run() -> Result<()> {
+pub fn run(tab: Tab) -> Result<()> {
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("the server manager needs a terminal, connect with plain \"ssh\" and no command");
     }
@@ -42,20 +43,21 @@ pub fn run() -> Result<()> {
     }));
     execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
 
-    let result = main_loop(&mut terminal);
+    let result = main_loop(&mut terminal, tab);
 
     execute!(stdout(), DisableMouseCapture, DisableBracketedPaste).ok();
     ratatui::restore();
     result
 }
 
-/// Draws the screen and handles input until the user quits.
+/// Opens the tab, then draws the screen and handles input until the user quits.
 ///
 /// # Errors
 ///
 /// Returns an error if the terminal cannot be read or drawn to.
-fn main_loop(terminal: &mut DefaultTerminal) -> Result<()> {
+fn main_loop(terminal: &mut DefaultTerminal, tab: Tab) -> Result<()> {
     let mut app = App::new();
+    app.open_tab(tab);
     app.connect();
     while !app.quit {
         app.receive_messages();

@@ -783,7 +783,7 @@ impl App {
     }
 
     /// Opens a tab.
-    fn open_tab(&mut self, tab: Tab) {
+    pub fn open_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.clamp_focus();
     }
