@@ -1561,6 +1561,45 @@ mod tests {
     }
 
     #[test]
+    fn uploads_can_be_imported_together() {
+        let mut app = app();
+        app.snapshot.phase = Phase::Stopped;
+        let upload = |name: &str, complete| Upload { name: name.into(), size: 5, complete };
+        app.snapshot.uploads = vec![upload("a.zip", true), upload("b.zip", true), upload("c.zip", false)];
+        // Worlds need a name each
+        tabs::act(&mut app, Act::UploadWorld, 0);
+        assert!(!render(&mut app, 64, 20).contains("Import all"));
+        press(&mut app, &[KeyCode::Char('a')]);
+        assert_eq!(app.last_sent, None);
+        app.popups.clear();
+        tabs::act(&mut app, Act::UploadAddon, 0);
+        let screen = render(&mut app, 64, 20);
+        assert!(screen.contains("A Import all 2"), "{screen}");
+        press(&mut app, &[KeyCode::Char('a'), KeyCode::Char('a'), KeyCode::Enter]);
+        assert_eq!((app.last_sent.clone(), app.working), (Some(Command::ImportAll { world: None }), 1));
+        app.on_message(Message::Done(Command::ImportAll { world: None }, Ok(())));
+        assert!(app.popups.is_empty());
+    }
+
+    #[test]
+    fn importing_one_upload_returns_to_the_others() {
+        for (names, stays) in [(vec!["a.jar", "b.jar"], true), (vec!["a.jar"], false)] {
+            let mut app = app();
+            let mut state = snapshot();
+            state.phase = Phase::Stopped;
+            state.uploads = names.iter().map(|name| Upload { name: name.to_string(), size: 5, complete: true }).collect();
+            state.review = Some(Review { kind: UploadKind::Addon, upload: "a.jar".into(), name: "A".into(), notes: vec![], error: None });
+            app.on_message(Message::Snapshot(Box::new(state)));
+            tabs::act(&mut app, Act::UploadAddon, 0);
+            press(&mut app, &[KeyCode::Enter]);
+            app.on_message(Message::Done(Command::CheckUpload { kind: UploadKind::Addon, name: "a.jar".into() }, Ok(())));
+            press(&mut app, &[KeyCode::Enter]);
+            app.on_message(Message::Done(Command::Import("A".into()), Ok(())));
+            assert_eq!(!app.popups.is_empty(), stays);
+        }
+    }
+
+    #[test]
     fn long_reviews_scroll() {
         let mut app = app();
         app.tab = Tab::Addons;

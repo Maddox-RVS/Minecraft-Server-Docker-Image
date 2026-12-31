@@ -245,7 +245,7 @@ Added keys are part of the container. Add them again after the container was rep
 
 Worlds, plugins, mods, packs and pictures go in and out over SFTP. You log in as `files`, with the same key and port as for SSH, and see two folders:
 
-- **`upload`**: put files here, then choose them in the manager. The manager removes an upload once it's imported.
+- **`upload`**: put files here, then choose them in the manager. The manager removes an upload once it's imported. With several data packs, plugins or mods, press `A` to import them all at once.
 - **`download`**: files you asked for in the manager appear here. They're deleted after about 5 minutes, so copy them to your computer.
 
 ### In a terminal, on every system

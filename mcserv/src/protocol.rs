@@ -222,6 +222,13 @@ pub enum Command {
     /// The text is the name for an imported world, or the address from which players download a
     /// resource pack, or the world for a data pack. It is ignored for anything else.
     Import(String),
+    /// Checks and imports every finished upload, without a review.
+    ///
+    /// Uploads that cannot be imported are skipped and stay in the upload folder.
+    ImportAll {
+        /// The world that the uploads are data packs for, or `None` if they are plugins or mods.
+        world: Option<String>,
+    },
     /// Changes the address in the link to the uploaded resource pack.
     SetPackAddress(String),
     /// Lets players download the resource pack with this project identifier from Modrinth.

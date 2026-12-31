@@ -877,10 +877,7 @@ impl Service {
                     (name, notes, Checked::Addons(bundle, path))
                 }),
                 UploadKind::DataPack => pack::open(&path, PackKind::Data, |done, total| job.progress(done, total)).map(|(file, staging)| {
-                    let mut name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    if staging.is_some() {
-                        name.push_str(".zip");
-                    }
+                    let name = pack_name(&path, staging.is_some());
                     let label = name.trim_end_matches(".zip").to_string();
                     (label, vec![], Checked::DataPack { file, name, staging, upload: path })
                 }),
@@ -1013,6 +1010,68 @@ impl Service {
                 Err(error)
             }
         }
+    }
+
+    /// Checks and imports every finished upload in the background, as data packs for a `world` or as
+    /// add-ons.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no upload is finished, another job is in progress, or the server is
+    /// running and `world` is `None`.
+    pub fn begin_import_all(self: &Arc<Self>, world: Option<String>) -> Result<()> {
+        ensure!(world.is_some() || !session::is_running(), "stop the server first");
+        let jar_type = self.jar_type()?;
+        let uploads: Vec<String> = self.scan_uploads().into_iter().filter(|upload| upload.complete).map(|upload| upload.name).collect();
+        ensure!(!uploads.is_empty(), "there's nothing to import");
+        {
+            // The outcome of an earlier check can be about one of these uploads
+            let _job = self.claim("Importing", Needs::Side)?;
+            self.drop_checked();
+        }
+        self.spawn("Importing", Needs::Both, move |service, job| {
+            let (mut files, mut partly, mut count, mut skipped) = (vec![], false, 0, vec![]);
+            for (index, name) in uploads.iter().enumerate() {
+                if service.is_stopping() {
+                    break;
+                }
+                job.step(format!("{} of {}", index + 1, uploads.len()));
+                let result = service.upload_path(name).and_then(|path| {
+                    match &world {
+                        Some(world) => partly |= import_pack(&path, world, &mut files)?,
+                        None => count += import_addons(&path, jar_type)?,
+                    }
+                    // The upload is the only copy until the import is in place
+                    super::transfer::remove(&path).ok();
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    skipped.push((name, error));
+                }
+            }
+            let added = match &world {
+                Some(world) if !files.is_empty() => {
+                    let end = if service.reload_packs(world, "Added", &files, partly)? { RESTART_HINT } else { "" };
+                    let what = if files.len() == 1 { "data pack" } else { "data packs" };
+                    format!("Added {} {what} to \"{world}\"{end}", files.len())
+                }
+                None if count > 0 => format!("Installed {}", addon_count(count, jar_type)),
+                _ => String::new(),
+            };
+            if skipped.is_empty() {
+                return Ok(added);
+            }
+            if !added.is_empty() {
+                service.say(Tone::Good, added);
+            }
+            for (name, error) in &skipped {
+                service.say(Tone::Bad, format!("Skipped {name}: {error:#}"));
+            }
+            match skipped.len() {
+                1 => Ok(String::new()),
+                count => bail!("{count} uploads couldn't be imported, see Activity in the Server tab"),
+            }
+        })
     }
 
     /// Makes a running server use the changed data packs of a world, and tells the players.
@@ -1408,6 +1467,54 @@ fn percent(line: &str) -> Option<f64> {
     let before = &line[..line.find('%')?];
     let digits = before.rsplit(|character: char| !character.is_ascii_digit()).next()?;
     digits.parse().ok().filter(|percent| *percent <= 100.0)
+}
+
+/// Returns the name under which an uploaded data pack is installed.
+///
+/// `zipped` tells that the upload was a folder, or a zip file that had to be packed again.
+fn pack_name(upload: &Path, zipped: bool) -> String {
+    let name = upload.file_name().unwrap_or_default().to_string_lossy();
+    if zipped { format!("{name}.zip") } else { name.into_owned() }
+}
+
+/// Adds an uploaded data pack to a world, and its name to the `files` of the same import.
+///
+/// Returns whether a reload does not apply everything in it.
+///
+/// # Errors
+///
+/// Returns an error if the upload is not a usable data pack, one of `files` has the same name, or
+/// it cannot be installed.
+fn import_pack(upload: &Path, world: &str, files: &mut Vec<String>) -> Result<bool> {
+    let (file, staging) = pack::open(upload, PackKind::Data, |_, _| {})?;
+    let name = pack_name(upload, staging.is_some());
+    let result = if files.contains(&name) {
+        Err(anyhow!("another upload has the same name"))
+    } else {
+        packs::install(&file, &name, world, staging.is_some())
+    };
+    if let Some(staging) = staging {
+        fs::remove_dir_all(staging).ok();
+    }
+    files.extend(result.is_ok().then_some(name));
+    result
+}
+
+/// Installs the plugins or mods in an upload, and returns their number.
+///
+/// # Errors
+///
+/// Returns an error if the upload has none that work, or one cannot be installed.
+fn import_addons(upload: &Path, jar_type: JarType) -> Result<usize> {
+    let bundle = addons::open(upload, jar_type, |_, _| {})?;
+    let result = bundle.found.iter().try_for_each(|found| {
+        let installed = addons::install(&found.path, jar_type, bundle.staging.is_some());
+        installed.map(|_| ()).with_context(|| format!("{} couldn't be installed", found.addon.name))
+    });
+    if let Some(staging) = &bundle.staging {
+        fs::remove_dir_all(staging).ok();
+    }
+    result.map(|()| bundle.found.len())
 }
 
 /// Returns the title and the remarks for the review of uploaded plugins or mods.

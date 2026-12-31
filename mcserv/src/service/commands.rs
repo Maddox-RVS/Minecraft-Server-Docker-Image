@@ -157,6 +157,7 @@ impl Service {
             Command::DownloadBackup(file) => self.begin_download_backup(file),
             Command::CheckUpload { kind, name } => self.begin_check(kind, name),
             Command::Import(name) => self.import(&name),
+            Command::ImportAll { world } => self.begin_import_all(world),
             Command::SetPackAddress(address) => {
                 let properties = self.state().snapshot.properties.clone();
                 let link = properties::get(&properties, "resource-pack").and_then(Link::parse);

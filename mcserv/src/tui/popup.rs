@@ -84,6 +84,8 @@ pub const YES: usize = 10_001;
 const SWITCH: usize = 10_002;
 /// The text field.
 pub const FIELD: usize = 10_003;
+/// The part number of the line that imports every upload.
+const ALL: usize = 10_004;
 
 /// The focused part of a popup with buttons.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1058,6 +1060,16 @@ impl UploadPopup {
         matches!(self.kind, UploadKind::World | UploadKind::ResourcePack)
     }
 
+    /// Returns whether several uploads of this kind can be in use at once.
+    fn takes_many(&self) -> bool {
+        matches!(self.kind, UploadKind::Addon | UploadKind::DataPack)
+    }
+
+    /// Returns the number of uploads that can be imported together.
+    fn count_all(&self, app: &App) -> usize {
+        if self.takes_many() { app.snapshot.uploads.iter().filter(|upload| upload.complete).count() } else { 0 }
+    }
+
     /// Returns whether the up and down keys scroll the remarks, as there are more than fit.
     fn scrolls(&self) -> bool {
         !self.has_field() && self.review.is_some() && !self.leaving && self.last_scroll.get() > 0
@@ -1081,7 +1093,19 @@ impl UploadPopup {
             }
             (Command::Import(_), _) if self.importing => {
                 self.importing = false;
+                // The snapshot can still have the imported file
+                let more = app.snapshot.uploads.iter().any(|upload| Some(&upload.name) != self.current.as_ref());
+                if result.is_ok() && self.takes_many() && more {
+                    self.reset();
+                    return Step::Stay;
+                }
                 finish(app, &mut self.error, result)
+            }
+            // The service shows the progress and the outcome
+            (Command::ImportAll { .. }, Ok(())) if self.importing => Step::Close,
+            (Command::ImportAll { .. }, Err(_)) => {
+                self.importing = false;
+                Step::Stay
             }
             _ => Step::Stay,
         }
@@ -1157,7 +1181,11 @@ impl UploadPopup {
         match key {
             // A check in progress continues, and the next check discards its outcome
             KeyCode::Esc | KeyCode::Char('q') => return Step::Close,
-            _ if self.current.is_some() => {}
+            _ if self.current.is_some() || self.importing => {}
+            KeyCode::Char('a' | 'A') if self.count_all(app) > 1 => {
+                self.importing = true;
+                app.send(Command::ImportAll { world: (self.kind == UploadKind::DataPack).then(|| self.world.clone()) });
+            }
             KeyCode::Up => self.selected = (self.selected + count - 1) % count,
             KeyCode::Down | KeyCode::Tab => self.selected = (self.selected + 1) % count,
             KeyCode::Enter | KeyCode::Char(' ') => {
@@ -1203,6 +1231,7 @@ impl UploadPopup {
                 Step::Stay
             }
             (YES, false) => self.on_key(app, KeyCode::Enter),
+            (ALL, _) if self.review.is_none() => self.on_key(app, KeyCode::Char('a')),
             _ if self.review.is_none() => {
                 self.selected = index;
                 self.on_key(app, KeyCode::Enter)
@@ -1246,6 +1275,13 @@ impl UploadPopup {
             text(buffer, inner.x, first_row, inner.width, &format!("{} Waiting for a file", spinner(app.tick)), GOLD, false);
         }
         let mut targets = vec![];
+        let count = self.count_all(app);
+        if count > 1 {
+            let line = Rect::new(inner.x, first_row - 1, inner.width, 1);
+            let end = text(buffer, line.x, line.y, line.width, "A", GOOD, true);
+            text(buffer, end + 1, line.y, line.width - 2, &format!("Import all {count}"), GOOD, false);
+            targets.push((line, ALL));
+        }
         let first = self.selected.saturating_sub(ROWS - 1);
         for (index, upload) in uploads.iter().enumerate().skip(first).take(ROWS) {
             let line = Rect::new(inner.x - 2, first_row + (index - first) as u16, inner.width + 4, 1);
