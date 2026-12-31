@@ -1568,13 +1568,13 @@ mod tests {
         app.snapshot.uploads = vec![upload("a.zip", true), upload("b.zip", true), upload("c.zip", false)];
         // Worlds need a name each
         tabs::act(&mut app, Act::UploadWorld, 0);
-        assert!(!render(&mut app, 64, 20).contains("Import all"));
+        assert!(!render(&mut app, 64, 20).contains("import all"));
         press(&mut app, &[KeyCode::Char('a')]);
         assert_eq!(app.last_sent, None);
         app.popups.clear();
         tabs::act(&mut app, Act::UploadAddon, 0);
         let screen = render(&mut app, 64, 20);
-        assert!(screen.contains("A Import all 2"), "{screen}");
+        assert!(screen.contains("Press A to import all 2") && screen.contains("A import all") && screen.contains("Esc close"), "{screen}");
         press(&mut app, &[KeyCode::Char('a'), KeyCode::Char('a'), KeyCode::Enter]);
         assert_eq!((app.last_sent.clone(), app.working), (Some(Command::ImportAll { world: None }), 1));
         app.on_message(Message::Done(Command::ImportAll { world: None }, Ok(())));

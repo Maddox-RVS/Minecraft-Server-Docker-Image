@@ -272,6 +272,9 @@ impl Popup {
             Popup::Browse(browser) => browser.keys(),
             Popup::Upload(upload) if upload.leaving => &[("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "back")],
             Popup::Upload(upload) => match &upload.review {
+                None if upload.takes_many() => {
+                    &[("▲ ▼", "move"), ("Enter", "import"), ("A", "import all"), ("Del", "delete"), ("Esc", "close")]
+                }
                 None => &[("▲ ▼", "move"), ("Enter", "import"), ("Del", "delete"), ("Esc", "close")],
                 Some(review) if review.error.is_some() => &[("Enter", "close"), ("Esc", "close")],
                 Some(_) if upload.scrolls() => &[("▲ ▼", "scroll"), ("◀ ▶", "choose"), ("Enter", "confirm"), ("Esc", "cancel")],
@@ -1278,8 +1281,7 @@ impl UploadPopup {
         let count = self.count_all(app);
         if count > 1 {
             let line = Rect::new(inner.x, first_row - 1, inner.width, 1);
-            let end = text(buffer, line.x, line.y, line.width, "A", GOOD, true);
-            text(buffer, end + 1, line.y, line.width - 2, &format!("Import all {count}"), GOOD, false);
+            text(buffer, line.x, line.y, line.width, &format!("Press A to import all {count}"), GOOD, true);
             targets.push((line, ALL));
         }
         let first = self.selected.saturating_sub(ROWS - 1);
